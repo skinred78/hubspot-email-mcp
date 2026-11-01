@@ -26,12 +26,22 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+_MAX_PENDING_SIGNINS = 1000  # sign-ins started but not finished (10-minute expiry)
+
+
 class _SimpleOAuthProvider:
     """Minimal in-memory OAuth 2.0 authorization server for Claude.ai connector auth.
 
     Supports dynamic client registration and the authorization code + PKCE flow.
-    The authorize step auto-approves — no login page — suitable for internal tools
-    where Claude.ai workspace membership is the trust boundary.
+    Sign-in gate (card vrpeng5, Nov 2026): the authorize step sends the person to
+    Microsoft 365 (Entra ID) sign-in, and a code is issued only when the signed-in
+    account is in the HUBSPOT_EMAIL_MCP_ALLOWED_ACCOUNTS allow-list. Registration stays
+    open (Claude.ai needs it) but grants nothing on its own. If the sign-in settings are
+    missing, OAuth sign-in fails closed; the static bearer token path still works.
+    Every access or refresh token carries the signed-in account (`subject`) and is
+    re-checked against the allow-list on each use, so tokens issued before the gate
+    (no account) and accounts removed from the allow-list stop working.
 
     State lives in memory. Set HUBSPOT_EMAIL_MCP_STATE_PATH (to a file on a durable
     Railway volume) to persist registrations + tokens across restarts; otherwise they
@@ -57,7 +67,66 @@ class _SimpleOAuthProvider:
         # local/stdio behaviour). Auth codes are intentionally NOT persisted: single-use,
         # 5-minute TTL, harmless to lose.
         self._state_path = os.environ.get("HUBSPOT_EMAIL_MCP_STATE_PATH", "").strip()
+        # Sign-in gate settings. Tenant ID is the directory GUID, not a domain name.
+        self._server_url = os.environ.get("SERVER_URL", "").strip().rstrip("/")
+        self._entra_tenant = os.environ.get("HUBSPOT_EMAIL_MCP_ENTRA_TENANT_ID", "").strip()
+        self._entra_client_id = os.environ.get("HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_ID", "").strip()
+        self._entra_client_secret = os.environ.get("HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET", "").strip()
+        # Leave unset in production. The local tests point it at a stand-in sign-in service.
+        self._entra_authority = os.environ.get(
+            "HUBSPOT_EMAIL_MCP_ENTRA_AUTHORITY", "https://login.microsoftonline.com"
+        ).strip().rstrip("/")
+        self._allowed_accounts = {
+            a.strip().lower()
+            for a in os.environ.get("HUBSPOT_EMAIL_MCP_ALLOWED_ACCOUNTS", "").split(",")
+            if a.strip()
+        }
+        # A client registered by anyone could otherwise send an allowed person's code to
+        # its own address (a phishing link). Codes go only to these exact callback addresses,
+        # or to a loopback address on this machine (Claude Code and other local clients).
+        self._allowed_redirects = {
+            u.strip()
+            for u in os.environ.get(
+                "HUBSPOT_EMAIL_MCP_ALLOWED_REDIRECTS",
+                "https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback",
+            ).split(",")
+            if u.strip()
+        }
+        self._pending: dict = {}  # Microsoft sign-ins in progress, keyed by state; memory only
+        if not self.signin_configured:
+            logger.warning(
+                "Sign-in gate not configured (Entra tenant/client/secret or allowed accounts missing): "
+                "OAuth sign-in is refused for everyone; the static bearer token still works."
+            )
         self._load_state()
+
+    @property
+    def signin_configured(self) -> bool:
+        from urllib.parse import urlparse
+        authority = urlparse(self._entra_authority)
+        # Plain http is accepted only for a loopback stand-in (the local tests).
+        authority_ok = authority.scheme == "https" or (
+            authority.scheme == "http" and authority.hostname in _LOOPBACK_HOSTS)
+        return bool(self._server_url and self._entra_tenant and self._entra_client_id
+                    and self._entra_client_secret and self._allowed_accounts and authority_ok)
+
+    def _redirect_allowed(self, redirect_uri: str) -> bool:
+        from urllib.parse import urlparse
+        u = urlparse(redirect_uri)
+        if u.scheme == "http" and u.hostname in _LOOPBACK_HOSTS:
+            return True
+        return redirect_uri in self._allowed_redirects
+
+    def _account_allowed(self, account) -> bool:
+        return bool(account) and account in self._allowed_accounts
+
+    @property
+    def _callback_url(self) -> str:
+        return f"{self._server_url}/oauth/microsoft/callback"
+
+    @property
+    def _entra_base(self) -> str:
+        return f"{self._entra_authority}/{self._entra_tenant}"
 
     def _load_state(self) -> None:
         """Rehydrate clients + tokens from the state file, if configured and present."""
@@ -127,19 +196,124 @@ class _SimpleOAuthProvider:
         self._save_state()
 
     async def authorize(self, client, params) -> str:
+        """Send the person to Microsoft sign-in. No code is issued here.
+
+        The code is issued in complete_sign_in(), after Microsoft confirms the account
+        and the account is on the allow-list.
+        """
+        from urllib.parse import urlencode, urlparse
+        from mcp.server.auth.provider import AuthorizeError
+        if not self.signin_configured:
+            raise AuthorizeError("access_denied", "Sign-in is not configured on this server.")
+        if not self._redirect_allowed(str(params.redirect_uri)):
+            audit_log({"event": "sign_in", "status": "refused", "reason": "redirect address not allowed",
+                       "redirect_host": urlparse(str(params.redirect_uri)).hostname,
+                       "client_id": client.client_id, "account": None})
+            raise AuthorizeError("access_denied", "This client's redirect address is not allowed.")
+        now = time.time()
+        self._pending = {k: v for k, v in self._pending.items() if v["expires_at"] > now}
+        if len(self._pending) >= _MAX_PENDING_SIGNINS:
+            raise AuthorizeError("temporarily_unavailable", "Too many sign-ins in progress. Try again shortly.")
+        key = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(16)
+        self._pending[key] = {"client_id": client.client_id, "params": params,
+                              "nonce": nonce, "expires_at": now + 600}
+        query = urlencode({
+            "client_id": self._entra_client_id,
+            "response_type": "code",
+            "redirect_uri": self._callback_url,
+            "response_mode": "query",
+            "scope": "openid profile",
+            "state": key,
+            "nonce": nonce,
+            "prompt": "select_account",
+        })
+        return f"{self._entra_base}/oauth2/v2.0/authorize?{query}"
+
+    async def _redeem_microsoft_code(self, code: str) -> dict:
+        """Exchange Microsoft's code for an ID token and return its claims.
+
+        The ID token comes straight from Microsoft's token endpoint over TLS, in exchange
+        for this app's client secret, so its signature is not separately checked (OpenID
+        Connect Core 3.1.3.7 allows this for the code flow). Its claims are checked in
+        _account_from_claims().
+        """
+        import httpx
+        async with httpx.AsyncClient(timeout=15) as http:
+            r = await http.post(f"{self._entra_base}/oauth2/v2.0/token", data={
+                "client_id": self._entra_client_id,
+                "client_secret": self._entra_client_secret,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": self._callback_url,
+                "scope": "openid profile",
+            })
+        r.raise_for_status()
+        payload = r.json()["id_token"].split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+
+    def _account_from_claims(self, claims: dict, nonce: str) -> Optional[str]:
+        """Return the lower-case account name if the ID token is for this app and tenant."""
+        if claims.get("aud") != self._entra_client_id:
+            return None
+        if claims.get("tid") != self._entra_tenant:
+            return None
+        if claims.get("iss") != f"{self._entra_base}/v2.0":
+            return None
+        if claims.get("nonce") != nonce:
+            return None
+        if float(claims.get("exp", 0)) < time.time():
+            return None
+        # preferred_username is the sign-in name (UPN). Only directory admins can change it;
+        # the optional `email` claim is not used because it can be unverified.
+        account = claims.get("preferred_username") or ""
+        return account.strip().lower() or None
+
+    async def complete_sign_in(self, request):
+        """Microsoft redirects here after sign-in. Issue the MCP code only to an allowed account."""
+        from starlette.responses import PlainTextResponse, RedirectResponse
         from mcp.server.auth.provider import AuthorizationCode, construct_redirect_uri
+        q = request.query_params
+        pending = self._pending.pop(q.get("state", ""), None)
+        if pending is None or pending["expires_at"] < time.time():
+            return PlainTextResponse(
+                "This sign-in link has expired or is not valid. Start again from Claude.", status_code=400)
+        if q.get("error") or not q.get("code"):
+            audit_log({"event": "sign_in", "status": "refused", "reason": f"microsoft: {q.get('error', 'no code')}",
+                       "client_id": pending["client_id"], "account": None})
+            return PlainTextResponse("Sign-in did not complete.", status_code=403)
+        try:
+            claims = await self._redeem_microsoft_code(q["code"])
+        except Exception as exc:
+            logger.warning("Microsoft code exchange failed: %s", type(exc).__name__)
+            audit_log({"event": "sign_in", "status": "refused", "reason": "code exchange failed",
+                       "client_id": pending["client_id"], "account": None})
+            return PlainTextResponse("Sign-in could not be confirmed with Microsoft.", status_code=403)
+        account = self._account_from_claims(claims, pending["nonce"])
+        if not self._account_allowed(account):
+            audit_log({"event": "sign_in", "status": "refused",
+                       "reason": "token check failed" if account is None else "account not on allow-list",
+                       "client_id": pending["client_id"], "account": account})
+            return PlainTextResponse(
+                "This account is not allowed to use the HubSpot email server. Ask the person who manages this server for access.",
+                status_code=403)
+        params = pending["params"]
         code = secrets.token_urlsafe(32)
         self._codes[code] = AuthorizationCode(
             code=code,
             scopes=params.scopes or [],
             expires_at=time.time() + 300,
-            client_id=client.client_id,
+            client_id=pending["client_id"],
             code_challenge=params.code_challenge,
             redirect_uri=params.redirect_uri,
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
             resource=params.resource,
+            subject=account,
         )
-        return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
+        audit_log({"event": "sign_in", "status": "ok", "client_id": pending["client_id"], "account": account})
+        return RedirectResponse(
+            construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state), status_code=302)
 
     async def load_authorization_code(self, client, authorization_code: str):
         return self._codes.get(authorization_code)
@@ -156,11 +330,13 @@ class _SimpleOAuthProvider:
             scopes=authorization_code.scopes,
             expires_at=None,
             resource=authorization_code.resource,
+            subject=authorization_code.subject,
         )
         self._refresh_tokens[refresh] = RefreshToken(
             token=refresh,
             client_id=client.client_id,
             scopes=authorization_code.scopes,
+            subject=authorization_code.subject,
         )
         self._save_state()
         return OAuthToken(
@@ -171,7 +347,10 @@ class _SimpleOAuthProvider:
         )
 
     async def load_refresh_token(self, client, refresh_token: str):
-        return self._refresh_tokens.get(refresh_token)
+        existing = self._refresh_tokens.get(refresh_token)
+        if existing is not None and not self._account_allowed(existing.subject):
+            return None  # issued before the sign-in gate, or account removed from the allow-list
+        return existing
 
     async def exchange_refresh_token(self, client, refresh_token, scopes):
         from mcp.server.auth.provider import AccessToken, RefreshToken
@@ -182,9 +361,11 @@ class _SimpleOAuthProvider:
         effective_scopes = scopes or refresh_token.scopes
         self._access_tokens[access] = AccessToken(
             token=access, client_id=client.client_id, scopes=effective_scopes, expires_at=None,
+            subject=refresh_token.subject,
         )
         self._refresh_tokens[new_refresh] = RefreshToken(
             token=new_refresh, client_id=client.client_id, scopes=effective_scopes,
+            subject=refresh_token.subject,
         )
         self._save_state()
         return OAuthToken(access_token=access, token_type="bearer", refresh_token=new_refresh)
@@ -192,6 +373,8 @@ class _SimpleOAuthProvider:
     async def load_access_token(self, token: str):
         existing = self._access_tokens.get(token)
         if existing is not None:
+            if not self._account_allowed(existing.subject):
+                return None  # issued before the sign-in gate, or account removed from the allow-list
             return existing
         # Headless / service-token path: a pre-shared static bearer that bypasses the
         # interactive browser OAuth flow. Constant-time compare to avoid timing leaks.
@@ -202,6 +385,7 @@ class _SimpleOAuthProvider:
                 client_id="headless-service",
                 scopes=[],
                 expires_at=None,
+                subject="static-token",
             )
         return None
 
@@ -214,13 +398,26 @@ class _SimpleOAuthProvider:
         self._save_state()
 
 
+class _AuditedFastMCP(FastMCP):
+    """FastMCP that writes one audit line per tool call, read or write, with the caller's account."""
+
+    async def call_tool(self, name, arguments):
+        try:
+            result = await super().call_tool(name, arguments)
+        except Exception as exc:
+            audit_log({"event": "tool_call", "tool": name, "status": "error", "error": str(exc)[:300]})
+            raise
+        audit_log({"event": "tool_call", "tool": name, "status": "ok"})
+        return result
+
+
 # Initialize FastMCP — with OAuth if SERVER_URL is set (remote/Claude.ai), plain otherwise (stdio/local).
 _SERVER_URL = os.environ.get("SERVER_URL", "")
 if _SERVER_URL:
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
     from mcp.server.transport_security import TransportSecuritySettings
     _oauth_provider = _SimpleOAuthProvider()
-    mcp = FastMCP(
+    mcp = _AuditedFastMCP(
         "hubspot-email",
         auth_server_provider=_oauth_provider,
         auth=AuthSettings(
@@ -241,7 +438,7 @@ if _SERVER_URL:
         stateless_http=True,
     )
 else:
-    mcp = FastMCP("hubspot-email", stateless_http=True)
+    mcp = _AuditedFastMCP("hubspot-email", stateless_http=True)
 
 
 @mcp.custom_route("/health", methods=["GET"])
@@ -253,6 +450,13 @@ async def _health_check(request):
     """
     from starlette.responses import PlainTextResponse
     return PlainTextResponse("ok")
+
+
+if _SERVER_URL:
+    @mcp.custom_route("/oauth/microsoft/callback", methods=["GET"])
+    async def _microsoft_callback(request):
+        """Microsoft sign-in returns here; the provider checks the account and the allow-list."""
+        return await _oauth_provider.complete_sign_in(request)
 
 
 # Global configuration
@@ -327,6 +531,22 @@ def get_hubspot_headers() -> Dict[str, str]:
     }
 
 
+def _caller_identity() -> Dict:
+    """The signed-in account and client behind the current request, for the audit log.
+
+    `account` is the Microsoft account for an OAuth sign-in, "static-token" for the static
+    bearer token, and None when there is no signed-in request (local stdio use).
+    """
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+        tok = get_access_token()
+    except Exception:
+        tok = None
+    if tok is None:
+        return {"account": None}
+    return {"account": tok.subject, "client_id": tok.client_id}
+
+
 def audit_log(event: Dict) -> None:
     """
     Append a structured JSON line to the audit log.
@@ -338,7 +558,7 @@ def audit_log(event: Dict) -> None:
     Always stamps `ts` (UTC ISO 8601). Falls back to stderr logging if no audit_log_path
     is configured or the write fails — auditing must never silently disappear.
     """
-    event = {"ts": datetime.now(timezone.utc).isoformat(), **event}
+    event = {"ts": datetime.now(timezone.utc).isoformat(), **_caller_identity(), **event}
     line = json.dumps(event, ensure_ascii=False)
     path = config.get("audit_log_path")
     if path:
