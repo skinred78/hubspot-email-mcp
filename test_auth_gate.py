@@ -258,7 +258,9 @@ class McpSession:
         r = self.post({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}})
         if r.status_code == 200:
-            self.h["mcp-session-id"] = r.headers["mcp-session-id"]
+            # a stateless server (fd26f46, 7 Nov 2026) sends no session id; a stateful one does
+            if "mcp-session-id" in r.headers:
+                self.h["mcp-session-id"] = r.headers["mcp-session-id"]
             self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return r
 
