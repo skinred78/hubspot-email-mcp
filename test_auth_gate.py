@@ -361,6 +361,12 @@ def main():
     check("allowed account: create_form runs and its audit line names the account (task VND-11)",
           ok and bool(cf) and cf[-1].get("account") == ALLOWED and cf[-1].get("new_id") == "1001",
           json.dumps(cf[-1] if cf else body)[:200])
+    status, body = s.rpc("tools/call", {"name": "create_workflow", "arguments": {
+        "template_flow_id": "4242", "name": "ZZZ TEST gate"}})
+    cw = [a for a in audit_lines() if a.get("event") == "create_workflow" and a.get("status") != "attempt"]
+    check("allowed account: create_workflow's audit line names the account (task VND-11)",
+          status == 200 and bool(cw) and cw[-1].get("account") == ALLOWED and cw[-1].get("new_id") == "1001",
+          json.dumps(cw[-1] if cw else body)[:200])
     ok_signins = [a for a in audit_lines() if a.get("event") == "sign_in" and a.get("status") == "ok"]
     check("successful sign-in is written to the audit log", any(a.get("account") == ALLOWED for a in ok_signins))
     cid2, tok2 = sign_in_fully(SECOND_ALLOWED)

@@ -3085,7 +3085,7 @@ _FW_ALLOWED = [
     ("GET", r"/marketing/v3/forms/?"),
     ("GET", r"/marketing/v3/forms/[0-9A-Za-z-]+"),
     ("GET", r"/automation/v4/flows/?"),
-    ("GET", r"/automation/v4/flows/\d+"),
+    ("GET", r"/automation/v4/flows/[0-9]+"),
     ("POST", r"/marketing/v3/forms/?"),
     ("POST", r"/automation/v4/flows/?"),
 ]
@@ -3168,6 +3168,9 @@ def _apply_form_changes(body: Dict, field_labels: Dict, remove_fields: List, req
     for add in add_fields:
         if not isinstance(add.get("field"), dict) or not add["field"].get("name"):
             raise ValueError("each add_fields item needs 'after' (a field name) and 'field' (HubSpot field JSON with a name)")
+        extra = sorted(set(add["field"]) - _ADD_FIELD_KEYS)
+        if extra:
+            raise ValueError(f"an added field may only set {sorted(_ADD_FIELD_KEYS)}; not allowed: {extra}")
         for g in groups:
             ns = [f.get("name") for f in g.get("fields", [])]
             if add["after"] in ns:
@@ -3193,6 +3196,21 @@ def _flow_run_order(flow: Dict) -> List[Dict]:
         raise ValueError("the template workflow branches or has steps off the main path. "
                          "Pick a straight-line template, or build this one in HubSpot.")
     return order
+
+
+_FORM_ID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
+_FLOW_ID_RE = re.compile(r"[0-9]{1,20}")
+# Keys a caller may set on a field added with add_fields. Anything else (for example a
+# default value that would write a CRM property) is refused.
+_ADD_FIELD_KEYS = {"name", "label", "fieldType", "objectTypeId", "required", "hidden",
+                   "placeholder", "description", "options", "validation"}
+
+
+def _check_id(value, pattern, what: str) -> str:
+    v = str(value or "").strip()
+    if not pattern.fullmatch(v):
+        raise ValueError(f"{what} must be a HubSpot id (got {v!r})")
+    return v
 
 
 def _check_new_name(name: str) -> str:
@@ -3267,7 +3285,9 @@ def create_form(
         Dict {id, name, edit_url, fields} (or {dry_run: true, name, fields} on a dry run).
     """
     name = _check_new_name(name)
-    tid = str(template_form_id).strip()
+    tid = _check_id(template_form_id, _FORM_ID_RE, "template_form_id")
+    if redirect_url and not re.fullmatch(r"https://[^\s\"'<>]+", redirect_url.strip()):
+        raise ValueError("redirect_url must be a full https:// address")
     code, tmpl = _guarded_call("GET", f"/marketing/v3/forms/{tid}")
     if code != 200:
         raise RuntimeError(_hs_failure("Reading the template form", code, tmpl, "forms"))
@@ -3277,13 +3297,22 @@ def create_form(
     # set: [createdAt]" without it, tested 4 Dec 2026). The copy gets the time of creation.
     body["createdAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     if redirect_url:
-        body.setdefault("configuration", {})["postSubmitAction"] = {"type": "redirect_url", "value": redirect_url}
+        if not isinstance(body.get("configuration"), dict):
+            body["configuration"] = {}
+        body["configuration"]["postSubmitAction"] = {"type": "redirect_url", "value": redirect_url.strip()}
     _apply_form_changes(body, field_labels or {}, remove_fields or [], required or {}, hidden or {},
                         field_options or {}, add_fields or [])
     fields = _form_field_names(body)
     if dry_run:
         return {"dry_run": True, "name": name, "template_form_id": tid, "fields": fields}
-    code, res = _guarded_call("POST", "/marketing/v3/forms", body)
+    audit_log({"event": "create_form", "status": "attempt", "template_form_id": tid, "name": name})
+    try:
+        code, res = _guarded_call("POST", "/marketing/v3/forms", body)
+    except Exception as exc:
+        audit_log({"event": "create_form", "status": "error", "template_form_id": tid, "name": name,
+                   "error": f"{type(exc).__name__}: {exc}"[:300],
+                   "note": "HubSpot may have created the form; search for the name before retrying"})
+        raise
     if code not in (200, 201) or not res.get("id"):
         audit_log({"event": "create_form", "status": "error", "template_form_id": tid, "name": name,
                    "error": f"HTTP {code} {res.get('message', '')}"[:300]})
@@ -3345,7 +3374,7 @@ def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[s
         Dict {id, name, switched_off, edit_url, steps} (or {dry_run: true, name, steps} on a dry run).
     """
     name = _check_new_name(name)
-    tid = str(template_flow_id).strip()
+    tid = _check_id(template_flow_id, _FLOW_ID_RE, "template_flow_id")
     code, tmpl = _guarded_call("GET", f"/automation/v4/flows/{tid}")
     if code != 200:
         raise RuntimeError(_hs_failure("Reading the template workflow", code, tmpl, "automation"))
@@ -3354,7 +3383,7 @@ def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[s
     body["isEnabled"] = False
     order = _flow_run_order(body)
     sends = [act for act in order if "content_id" in (act.get("fields") or {})]
-    ids = [str(i).strip() for i in (email_ids or [])]
+    ids = [_check_id(i, _FLOW_ID_RE, "each email id") for i in (email_ids or [])]
     if sends and not ids:
         raise ValueError(f"the template sends {len(sends)} email(s), so email_ids must list the new emails. "
                          "A copy without them would send the template's existing emails.")
@@ -3368,13 +3397,24 @@ def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[s
              for a in order]
     if dry_run:
         return {"dry_run": True, "name": name, "template_flow_id": tid, "switched_off": True, "steps": steps}
-    code, res = _guarded_call("POST", "/automation/v4/flows", body)
+    audit_log({"event": "create_workflow", "status": "attempt", "template_flow_id": tid, "name": name,
+               "email_ids": ids})
+    try:
+        code, res = _guarded_call("POST", "/automation/v4/flows", body)
+    except Exception as exc:
+        audit_log({"event": "create_workflow", "status": "error", "template_flow_id": tid, "name": name,
+                   "error": f"{type(exc).__name__}: {exc}"[:300],
+                   "note": "HubSpot may have created the workflow; search for the name before retrying"})
+        raise
     if code not in (200, 201) or not res.get("id"):
         audit_log({"event": "create_workflow", "status": "error", "template_flow_id": tid, "name": name,
                    "error": f"HTTP {code} {res.get('message', '')}"[:300]})
         raise RuntimeError(_hs_failure("Creating the workflow", code, res, "automation"))
     fid = str(res["id"])
-    code, back = _guarded_call("GET", f"/automation/v4/flows/{fid}")
+    try:
+        code, back = _guarded_call("GET", f"/automation/v4/flows/{fid}")
+    except Exception as exc:  # the workflow exists: record its id whatever happens here
+        code, back = 0, {"message": f"{type(exc).__name__}: {exc}"[:200]}
     off = code == 200 and back.get("isEnabled") is False
     edit_url = f"https://app.hubspot.com/workflows/{get_portal_id()}/platform/flow/{fid}/edit"
     audit_log({"event": "create_workflow", "status": "ok" if off else "check_failed", "template_flow_id": tid,

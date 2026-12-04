@@ -79,7 +79,8 @@ NO_EMAIL = _flow([
     {"actionId": "1", "actionTypeId": "0-5", "fields": {"property_name": "lifecyclestage"}},
 ], "1", fid="503")
 
-STATE = {"created_flow_enabled": False, "forms_status": 200}
+STATE = {"created_flow_enabled": False, "forms_status": 200, "post_raises": False, "readback_raises": False}
+NULL_CONFIG_FORM_ID = "cccc1111-2222-3333-4444-555566667777"
 
 
 class _Resp:
@@ -112,12 +113,16 @@ def _get(url, *a, **k):
                            "paging": {"next": {"after": "CUR"}}})
     if p == f"/marketing/v3/forms/{FORM_ID}":
         return _Resp(200, copy.deepcopy(TEMPLATE_FORM))
+    if p == f"/marketing/v3/forms/{NULL_CONFIG_FORM_ID}":
+        return _Resp(200, dict(copy.deepcopy(TEMPLATE_FORM), id=NULL_CONFIG_FORM_ID, configuration=None))
     if p.rstrip("/") == "/automation/v4/flows":
         return _Resp(200, {"results": [STRAIGHT, BRANCHING]})
     for f in (STRAIGHT, BRANCHING, NO_EMAIL):
         if p == f"/automation/v4/flows/{f['id']}":
             return _Resp(200, copy.deepcopy(f))
     if p == "/automation/v4/flows/777":
+        if STATE["readback_raises"]:
+            raise TimeoutError("stub read-back timeout")
         return _Resp(200, {"id": "777", "isEnabled": STATE["created_flow_enabled"]})
     return _Resp(404, {"message": "not found"})
 
@@ -125,6 +130,8 @@ def _get(url, *a, **k):
 def _post(url, *a, json=None, **k):
     p = _path(url)
     CALLS.append(("POST", p, copy.deepcopy(json)))
+    if STATE["post_raises"]:
+        raise TimeoutError("stub POST timeout")
     if p.rstrip("/") == "/marketing/v3/forms":
         return _Resp(201, dict(json, id="new-form-1"))
     if p.rstrip("/") == "/automation/v4/flows":
@@ -228,7 +235,8 @@ def main():
           [f["name"] for f in body["fieldGroups"][0]["fields"]] == ["email", "phone", "firstname"])
     check("redirect set", body.get("configuration", {}).get("postSubmitAction", {}).get("value") == "https://www.edanz.com/ja/thanks")
     check("the empty group left by the removed field is dropped", len(body.get("fieldGroups", [])) == 2)
-    check("the template form is never written", not [c for c in CALLS if c[0] != "GET" and FORM_ID in c[1]])
+    check("the only write is that one POST (the template is only read)",
+          [c[0] for c in CALLS if c[0] != "GET"] == ["POST"])
     check("result carries the new id and an edit link",
           ok and res.get("id") == "new-form-1" and "/forms/123/editor/new-form-1/" in res.get("edit_url", ""))
     a = [x for x in audit() if x.get("event") == "create_form"]
@@ -253,7 +261,32 @@ def main():
     CALLS.clear()
     ok, err = call("create_form", {"template_form_id": "../../cms/v3/pages/landing-pages/1/publish", "name": "x"})
     check("a template id that tries to reach another path is refused before any call",
-          not ok and "not allowed" in err and not CALLS, err[:160])
+          not ok and ("not allowed" in err or "must be a HubSpot id" in err) and not CALLS, err[:160])
+
+    for bad in ["", "   ", "abc?x=1", "abc#x", "abc%2Fpublish", "a/b", "abc def", "ａｂｃ", "x" * 65]:
+        CALLS.clear()
+        ok, err = call("create_form", {"template_form_id": bad, "name": "ZZZ TEST"})
+        check(f"template_form_id {bad[:12]!r} refused before any call", not ok and not CALLS, err[:120])
+    CALLS.clear()
+    ok, err = call("create_form", {"template_form_id": FORM_ID, "name": "ZZZ TEST",
+                                   "add_fields": [{"after": "email", "field": {"name": "lifecyclestage", "label": "x",
+                                                   "fieldType": "single_line_text", "defaultValue": "customer"}}]})
+    check("an added field may not set a default value (or any key off the list)",
+          not ok and "defaultValue" in err and not posts("/marketing"), err[:160])
+    for bad in ["javascript:alert(1)", "http://example.com", "https://ex ample.com", "//evil.example"]:
+        ok, err = call("create_form", {"template_form_id": FORM_ID, "name": "ZZZ TEST", "redirect_url": bad})
+        check(f"redirect_url {bad!r} refused", not ok and "https" in err)
+    ok, res = call("create_form", {"template_form_id": NULL_CONFIG_FORM_ID, "name": "ZZZ TEST null config",
+                                   "redirect_url": "https://www.edanz.com/ja/thanks", "dry_run": True})
+    check("a template with configuration null still takes a redirect", ok and res.get("dry_run"), str(res)[:160])
+    STATE["post_raises"] = True
+    n0 = len(audit())
+    ok, err = call("create_form", {"template_form_id": FORM_ID, "name": "ZZZ TEST timeout"})
+    new = [x for x in audit()[n0:] if x.get("event") == "create_form"]
+    check("a create_form POST that fails still leaves an attempt line and an error line",
+          not ok and [x["status"] for x in new] == ["attempt", "error"] and "search for the name" in new[-1].get("note", ""),
+          json.dumps(new)[:200])
+    STATE["post_raises"] = False
 
     print("\n-- create_workflow copies a workflow, switched off")
     CALLS.clear()
@@ -293,6 +326,28 @@ def main():
     check("and the audit line says the check failed", a and a[-1].get("status") == "check_failed")
     STATE["created_flow_enabled"] = False
 
+    for bad in ["", "501?isEnabled=true", "501/../9", "١٢٣", "50 1", "abc"]:
+        CALLS.clear()
+        ok, err = call("create_workflow", {"template_flow_id": bad, "name": "ZZZ TEST"})
+        check(f"template_flow_id {bad[:12]!r} refused before any call", not ok and not CALLS, err[:120])
+    CALLS.clear()
+    ok, err = call("create_workflow", {"template_flow_id": "501", "name": "ZZZ TEST", "email_ids": ["111", "1; DROP"]})
+    check("non-numeric email ids are refused", not ok and "email id" in err and not posts("/automation"), err[:120])
+    STATE["readback_raises"] = True
+    ok, res = call("create_workflow", {"template_flow_id": "503", "name": "ZZZ TEST readback"})
+    a = [x for x in audit() if x.get("event") == "create_workflow"]
+    check("if the read-back fails, the audit line still has the new id and the result warns",
+          ok and a and a[-1].get("new_id") == "777" and a[-1].get("status") == "check_failed" and "warning" in res,
+          json.dumps(a[-1] if a else {})[:200])
+    STATE["readback_raises"] = False
+    STATE["post_raises"] = True
+    n0 = len(audit())
+    ok, err = call("create_workflow", {"template_flow_id": "503", "name": "ZZZ TEST timeout"})
+    new = [x for x in audit()[n0:] if x.get("event") == "create_workflow"]
+    check("a create_workflow POST that fails still leaves an attempt line and an error line",
+          not ok and [x["status"] for x in new] == ["attempt", "error"], json.dumps(new)[:200])
+    STATE["post_raises"] = False
+
     print("\n-- The guard refuses anything else before it is sent")
     g = server._guarded_call
     cases = [
@@ -311,6 +366,7 @@ def main():
         ("GET with dot segments", "GET", "/marketing/v3/forms/../../crm/v3/objects/contacts", None),
         ("GET with encoded dots", "GET", "/marketing/v3/forms/%2e%2e/x", None),
         ("GET outside forms and workflows", "GET", "/crm/v3/objects/contacts", None),
+        ("GET workflow id in non-ASCII digits", "GET", "/automation/v4/flows/١٢٣", None),
     ]
     for label, m, p, b in cases:
         CALLS.clear()
