@@ -191,8 +191,8 @@ def posts(path_start):
 def main():
     print("\n-- The server lists the new tools beside the nine email tools")
     names = sorted(t.name for t in asyncio.run(server.mcp.list_tools()))
-    check("13 tools: 9 email tools + list_forms, create_form, list_workflows, create_workflow",
-          len(names) == 13 and {"list_forms", "create_form", "list_workflows", "create_workflow"} <= set(names),
+    check("the form and workflow tools are listed (23 tools in all since task VND-14)",
+          len(names) == 23 and {"list_forms", "create_form", "list_workflows", "create_workflow"} <= set(names),
           ", ".join(names))
 
     print("\n-- list_forms and list_workflows only read")

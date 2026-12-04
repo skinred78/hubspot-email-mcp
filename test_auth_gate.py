@@ -347,7 +347,8 @@ def main():
     check("allowed account: MCP initialize", s.initialize().status_code == 200)
     status, body = s.rpc("tools/list")
     names = [t["name"] for t in (body or {}).get("result", {}).get("tools", [])]
-    check("allowed account: tools/list shows all 13 tools (9 email, 4 form and workflow)", len(names) == 13, ", ".join(names))
+    check("allowed account: tools/list shows all 23 tools (9 email, 4 form and workflow, 10 page, blog, list and property)",
+          len(names) == 23, ", ".join(names))
     status, body = s.rpc("tools/call", {"name": "list_emails", "arguments": {}})
     ok = status == 200 and not body["result"].get("isError")
     check("allowed account: list_emails runs (HubSpot stubbed)", ok)
