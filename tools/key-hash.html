@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Make a key for the HubSpot server</title>
 <style>
@@ -26,11 +26,12 @@
 <input id="name" autocomplete="off" spellcheck="false" maxlength="40">
 
 <button id="make" type="button">2. Make a new key</button>
-<p class="note">Or paste an existing key below instead.</p>
+<p class="note">To redo a key's Railway line, paste a key this page made earlier into box 3.</p>
 
 <label for="key">3. The key: save it in Bitwarden, then send it to the person with a Bitwarden Send</label>
 <input id="key" autocomplete="off" spellcheck="false">
 <button id="copykey" type="button">Copy the key</button>
+<p class="note">After you paste the key into Bitwarden, copy any other text so the key leaves your clipboard.</p>
 
 <label for="line">4. The Railway line: add it to HUBSPOT_EMAIL_MCP_PERSON_KEYS</label>
 <output id="line" aria-live="polite"></output>
@@ -48,7 +49,7 @@
     const key = $("key").value.trim();
     $("line").textContent = "";
     if (!key) return msg("");
-    if (key.length < 32) return msg("The key must be at least 32 characters. Use 'Make a new key'.", true);
+    if (!/^edz_[A-Za-z0-9_-]{43}$/.test(key)) return msg("Use a key made by this page ('Make a new key'). Other text is not accepted.", true);
     if (!nameOk(name)) return msg("Type the person's name first: lower-case letters, digits, '.', '_' or '-'.", true);
     const bytes = new TextEncoder().encode(key);
     const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -68,8 +69,12 @@
   $("key").addEventListener("input", update);
   const copy = async (text, what) => {
     if (!text) return msg(`Nothing to copy yet.`, true);
-    await navigator.clipboard.writeText(text);
-    msg(`${what} copied.`);
+    try {
+      await navigator.clipboard.writeText(text);
+      msg(`${what} copied.`);
+    } catch (e) {
+      msg(`Copying did not work in this browser. Select the text and copy it by hand, or open this file in Chrome.`, true);
+    }
   };
   $("copykey").addEventListener("click", () => copy($("key").value.trim(), "The key"));
   $("copyline").addEventListener("click", () => copy($("line").textContent, "The Railway line"));

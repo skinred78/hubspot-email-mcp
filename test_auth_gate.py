@@ -454,8 +454,26 @@ def main():
     check("with the setting empty, no person key works and the fixed key still does",
           asyncio.run(p3.load_access_token(AYA_KEY)) is None
           and asyncio.run(p3.load_access_token(STATIC_TOKEN)).subject == "static-token")
-    leaked = any(_h(AYA_KEY) in json.dumps(a) or AYA_KEY in json.dumps(a) for a in audit_lines())
+    leaked = any(_h(k) in json.dumps(a) or k in json.dumps(a) for a in audit_lines() for k in (AYA_KEY, MINA_KEY))
     check("no key or hash appears in the audit log", not leaked)
+    import logging as _logging
+    seen = []
+    class _Grab(_logging.Handler):
+        def emit(self, rec):
+            seen.append(rec.getMessage())
+    grab = _Grab()
+    server.logger.addHandler(grab)
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = f"aya={_h(AYA_KEY)},bad={_h(MINA_KEY)[:10]},dup={_h(AYA_KEY)},aya={_h(MINA_KEY)}"
+    p4 = server._SimpleOAuthProvider()
+    asyncio.run(p4.load_access_token(AYA_KEY))
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = saved
+    server.logger.removeHandler(grab)
+    text = "\n".join(seen)
+    check("a repeated key and a repeated name are skipped", sorted(p4._person_keys) == ["aya"])
+    check("no key or hash, whole or in part, reaches the server log",
+          not any(x in text for x in (AYA_KEY, MINA_KEY, _h(AYA_KEY), _h(MINA_KEY), _h(MINA_KEY)[:10])), text[:200])
+    check("a non-ASCII bearer is refused, not an error",
+          asyncio.run(provider.load_access_token("caf\u00e9-" + "x" * 40)) is None)
 
     print("\n-- Tokens issued before the gate, and removed accounts, stop working")
     from mcp.server.auth.provider import AccessToken, RefreshToken

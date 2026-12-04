@@ -51,6 +51,9 @@ def _parse_person_keys(raw: str) -> Dict[str, str]:
         if name in keys:
             logger.warning(f"HUBSPOT_EMAIL_MCP_PERSON_KEYS has the name '{name}' twice; the later entry is skipped")
             continue
+        if key_hash in keys.values():
+            logger.warning(f"HUBSPOT_EMAIL_MCP_PERSON_KEYS entry {i} ('{name}') repeats another entry's key; skipped")
+            continue
         keys[name] = key_hash
     if keys:
         logger.info(f"Per-person keys loaded for: {', '.join(sorted(keys))}")
@@ -411,7 +414,7 @@ class _SimpleOAuthProvider:
             return existing
         # Headless / service-token path: a pre-shared static bearer that bypasses the
         # interactive browser OAuth flow. Constant-time compare to avoid timing leaks.
-        if self._static_token and secrets.compare_digest(token, self._static_token):
+        if self._static_token and secrets.compare_digest(token.encode("utf-8"), self._static_token.encode("utf-8")):
             from mcp.server.auth.provider import AccessToken
             return AccessToken(
                 token=token,
