@@ -347,13 +347,20 @@ def main():
     check("allowed account: MCP initialize", s.initialize().status_code == 200)
     status, body = s.rpc("tools/list")
     names = [t["name"] for t in (body or {}).get("result", {}).get("tools", [])]
-    check("allowed account: tools/list shows all 9 tools", len(names) == 9, ", ".join(names))
+    check("allowed account: tools/list shows all 13 tools (9 email, 4 form and workflow)", len(names) == 13, ", ".join(names))
     status, body = s.rpc("tools/call", {"name": "list_emails", "arguments": {}})
     ok = status == 200 and not body["result"].get("isError")
     check("allowed account: list_emails runs (HubSpot stubbed)", ok)
     tc = [a for a in audit_lines() if a.get("event") == "tool_call" and a.get("tool") == "list_emails"]
     check("audit log records the signed-in account on the tool call",
           bool(tc) and tc[-1].get("account") == ALLOWED, json.dumps(tc[-1] if tc else {}))
+    status, body = s.rpc("tools/call", {"name": "create_form", "arguments": {
+        "template_form_id": "aaaa1111-2222-3333-4444-555566667777", "name": "ZZZ TEST gate"}})
+    ok = status == 200 and not body["result"].get("isError")
+    cf = [a for a in audit_lines() if a.get("event") == "create_form"]
+    check("allowed account: create_form runs and its audit line names the account (task VND-11)",
+          ok and bool(cf) and cf[-1].get("account") == ALLOWED and cf[-1].get("new_id") == "1001",
+          json.dumps(cf[-1] if cf else body)[:200])
     ok_signins = [a for a in audit_lines() if a.get("event") == "sign_in" and a.get("status") == "ok"]
     check("successful sign-in is written to the audit log", any(a.get("account") == ALLOWED for a in ok_signins))
     cid2, tok2 = sign_in_fully(SECOND_ALLOWED)
