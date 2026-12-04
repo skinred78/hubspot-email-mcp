@@ -3106,6 +3106,7 @@ _FW_ALLOWED = [
 ]
 # Fields a draft edit (PATCH) may send. Anything else, such as a publish date or a state,
 # is refused.
+_PROPERTY_KEYS = {"name", "label", "type", "fieldType", "groupName", "description", "options", "displayOrder"}
 _DRAFT_PATCH_KEYS = {"name", "layoutSections", "widgets", "htmlTitle", "slug", "metaDescription",
                      "postBody", "postSummary"}
 # Words that mark a publish, send, schedule or go-live call (as in the builder).
@@ -3119,14 +3120,15 @@ class GuardRefused(Exception):
 
 
 def _guarded_call(method: str, path: str, body: Optional[Dict] = None, params: Optional[Dict] = None,
-                  writable_ids: frozenset = frozenset()):
+                  writable_ids: frozenset = frozenset(), new_copy: bool = False):
     """Make one HubSpot call for the form and workflow tools, or refuse it before it is sent.
 
-    Refused: any method other than GET and POST; any path off _FW_ALLOWED; any publish, send,
+    Refused: any method other than GET, POST and PATCH; any path off _FW_ALLOWED; any publish, send,
     schedule or reset path; a workflow POST whose body does not say isEnabled false; dot
     segments or backslashes in a path; a draft edit (PATCH) on an id the calling tool did not
-    create or open in the same call (`writable_ids`), or with a field off _DRAFT_PATCH_KEYS; and
-    a property POST for a calculated or rollup property. Returns (status_code, json_dict).
+    create or open in the same call (`writable_ids`), or with a field off _DRAFT_PATCH_KEYS, or that
+    changes a name or address on anything but a new copy (`new_copy`); and a property POST with a
+    key off _PROPERTY_KEYS or for a calculated or rollup property. Returns (status_code, json_dict).
     """
     if ".." in path or "%2e" in path.lower() or "\\" in path:
         raise GuardRefused(f"{path}: dot segments and backslashes are not allowed in a path")
@@ -3144,9 +3146,11 @@ def _guarded_call(method: str, path: str, body: Optional[Dict] = None, params: O
         extra = sorted(set(body or {}) - _DRAFT_PATCH_KEYS)
         if not isinstance(body, dict) or extra:
             raise GuardRefused(f"{path}: a draft edit may not set {extra}")
+        if not new_copy and {"slug", "name"} & set(body):
+            raise GuardRefused(f"{path}: an existing page's draft may not change its name or address")
     if path.startswith("/crm/v3/properties/") and method == "POST":
         ft = str((body or {}).get("fieldType", "")) + str((body or {}).get("type", ""))
-        if not isinstance(body, dict) or "calculationFormula" in body or re.search(r"calculation|rollup", ft, re.I):
+        if not isinstance(body, dict) or set(body) - _PROPERTY_KEYS or re.search(r"calculation|rollup", ft, re.I):
             raise GuardRefused("calculated and rollup properties fill records at once; a person creates those in HubSpot")
     kwargs: Dict = {"headers": get_hubspot_headers(), "timeout": 30}
     if params:
@@ -3481,8 +3485,11 @@ def _inline_md(text: str) -> str:
     """Escape text, then apply **bold** and [label](url). HubSpot tokens stay as typed."""
     t = _html.escape(text, quote=False)
     t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
-    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', t)
+    t = re.sub(r"\[([^\]]+)\]\((https?://[^)\s\"'<>]+)\)", r'<a href="\2">\1</a>', t)
     return t
+
+
+_UNSAFE_HTML = re.compile(r"<\s*(script|iframe|object|embed|style)\b|\bon[a-z]+\s*=|javascript:", re.I)
 
 
 def _render_md(md: str, style_paragraphs: bool = False) -> str:
@@ -3491,6 +3498,9 @@ def _render_md(md: str, style_paragraphs: bool = False) -> str:
     used as HTML."""
     md = (md or "").strip("\n")
     if md.lstrip().startswith("<"):
+        if _UNSAFE_HTML.search(md):
+            raise ValueError("the HTML has a script, an embedded frame, an event handler or a javascript: link, "
+                             "which these tools do not put in a draft")
         return md
     out = []
     for block in re.split(r"\n\s*\n", md):
@@ -3567,10 +3577,16 @@ def _set_by_key(page: Dict, key: str, value) -> None:
 
 
 def _check_slots(page: Dict, slots: Dict) -> None:
+    """Check slot keys against the page, and every slot value, before anything is written."""
     known = {k for k, _, _ in _page_slots(page)}
     bad = [k for k in slots if k not in known]
     if bad:
         raise ValueError(f"slots {bad} are not on this page. Use get_page_slots to see its slots.")
+    for key, value in slots.items():
+        if key.endswith("/form"):
+            _check_id(value, _FORM_ID_RE, "a form slot value (form id)")
+        else:
+            _render_md(str(value))
 
 
 def _fill_slots(page: Dict, slots: Dict) -> None:
@@ -3606,7 +3622,11 @@ def _must_be_live(page: Dict, pid: str) -> None:
         raise ValueError(f"page {pid} is {state}. Only a published page's draft may be edited here, "
                          "because a draft or scheduled page could go live without a person publishing it.")
     pub = page.get("publishDate") or ""
-    if pub and pub > datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"):
+    try:
+        when = datetime.fromisoformat(pub.replace("Z", "+00:00")) if pub else None
+    except ValueError:
+        raise ValueError(f"page {pid} has a publish date this tool cannot read ({pub}).")
+    if when and when > datetime.now(timezone.utc):
         raise ValueError(f"page {pid} has a publish date in the future ({pub}).")
 
 
@@ -3726,7 +3746,8 @@ def create_page_draft(template_page_id: str, name: str, slots: Optional[Dict[str
         for field, val in (("htmlTitle", html_title), ("slug", slug), ("metaDescription", meta_description)):
             if val is not None:
                 patch[field] = val
-        code, res = _guarded_call("PATCH", f"{_PAGE_BASE['landing']}/{pid}/draft", patch, writable_ids=frozenset({pid}))
+        code, res = _guarded_call("PATCH", f"{_PAGE_BASE['landing']}/{pid}/draft", patch, writable_ids=frozenset({pid}),
+                                  new_copy=True)
         if code != 200:
             raise RuntimeError(_hs_failure(f"Filling page {pid}", code, res, "content") + f" Page: {_page_url(pid)}")
         code, back = _guarded_call("GET", f"{_PAGE_BASE['landing']}/{pid}/draft")
@@ -3780,6 +3801,10 @@ def edit_page_draft(page_id: str, slots: Dict[str, str], page_type: str = "landi
     info = {"page_id": pid, "page_type": page_type, "name": live.get("name")}
 
     def run():
+        c3, draft_now = _guarded_call("GET", f"{base}/{pid}/draft")
+        if c3 != 200 or _differs(draft, draft_now, _VOLATILE):
+            raise RuntimeError(f"the draft of page {pid} changed while this edit was being prepared. Nothing was "
+                               "written. Someone may be editing it; check in HubSpot and try again later.")
         _fill_slots(draft, slots)
         patch = {"layoutSections": draft.get("layoutSections", {}), "widgets": draft.get("widgets", {})}
         if html_title is not None:
@@ -3844,7 +3869,11 @@ def create_ab_variant(page_id: str, variation_name: str, slots: Optional[Dict[st
         if code != 200:
             raise RuntimeError(f"variant {vid} was made but cannot be read ({code}). Check it in HubSpot: {_page_url(vid)}")
         if slots:
-            _fill_slots(page, slots)
+            try:
+                _fill_slots(page, slots)
+            except ValueError as exc:
+                raise RuntimeError(f"variant {vid} was made, but {exc} The live page is now in A/B test mode. "
+                                   f"A person fills the variant or ends the test in HubSpot: {_page_url(vid)}") from exc
             code, res = _guarded_call("PATCH", f"{base}/{vid}/draft",
                                       {"layoutSections": page.get("layoutSections", {}), "widgets": page.get("widgets", {})},
                                       writable_ids=frozenset({vid}))
@@ -3921,20 +3950,21 @@ def create_blog_draft(template_post_id: str, name: str, body: str, html_title: O
         url = f"https://app.hubspot.com/blog/{get_portal_id()}/editor/{bid}/content"
         audit_log({"event": "create_blog_draft", "status": "copied", **info, "new_id": bid})
         code, post = _guarded_call("GET", f"/cms/v3/blogs/posts/{bid}")
-        if code != 200 or post.get("currentlyPublished") or "PUBLISHED" in str(post.get("state")) \
-                or "PUBLISHED" in str(post.get("currentState")):
+        state = post.get("state") or post.get("currentState")
+        if code != 200 or post.get("currentlyPublished") or state != "DRAFT":
             raise RuntimeError(f"copy {bid} is not an unpublished draft ({post.get('state')}). "
                                f"Stopped; a person checks it in HubSpot now: {url}")
         patch = {"name": name, "postBody": html_body, "htmlTitle": html_title if html_title is not None else name}
         for field, val in (("slug", slug), ("metaDescription", meta_description), ("postSummary", post_summary)):
             if val is not None:
                 patch[field] = val
-        code, res = _guarded_call("PATCH", f"/cms/v3/blogs/posts/{bid}/draft", patch, writable_ids=frozenset({bid}))
+        code, res = _guarded_call("PATCH", f"/cms/v3/blogs/posts/{bid}/draft", patch, writable_ids=frozenset({bid}),
+                                  new_copy=True)
         if code != 200:
             raise RuntimeError(_hs_failure(f"Filling post {bid}", code, res, "content") + f" Post: {url}")
         code, back = _guarded_call("GET", f"/cms/v3/blogs/posts/{bid}/draft")
         checks = {"unpublished draft": code == 200 and not back.get("currentlyPublished")
-                  and "PUBLISHED" not in str(back.get("state")),
+                  and (back.get("state") or back.get("currentState")) == "DRAFT",
                   "title set": back.get("htmlTitle") == patch["htmlTitle"],
                   "body filled": _filled(back.get("postBody"), html_body)}
         audit_log({"event": "create_blog_draft", "status": "ok" if all(checks.values()) else "check_failed",
@@ -3973,9 +4003,15 @@ def copy_list(template_list_id: str, name: str, replace: Optional[Dict[str, str]
     Args:
         template_list_id: The list to copy (from find_lists).
         name: Name of the new list. Test lists start with "ZZZ TEST".
-        replace: {old value: new value}, replaced inside filter values only. A whole number
-            matches only exactly. Every old value must be found.
+        replace: {old value: new value}. Each old text is replaced wherever it appears in the
+            filters (values, and also property names or operators if it matches them), so use a
+            distinctive value such as a date. A whole number matches only exactly. Every old value
+            must be found; an empty old value is refused.
         dry_run: When True, return the new filters and create nothing.
+
+    HubSpot's API cannot create some filters that HubSpot's own screens make, such as a relative
+    date range ("in the last 365 days") that leaves out the end day. Such a list is refused before
+    any call; a person duplicates it in HubSpot instead (tested 4 Dec 2026).
 
     Returns:
         Dict {listId, name, edit_url, replaced}.
@@ -3983,6 +4019,8 @@ def copy_list(template_list_id: str, name: str, replace: Optional[Dict[str, str]
     name = _check_new_name(name)
     lid = _check_id(template_list_id, _PAGE_ID_RE, "template_list_id")
     replace = {str(k): str(v) for k, v in (replace or {}).items()}
+    if any(not k for k in replace):
+        raise ValueError("an empty old value would replace every text in the filters")
     code, res = _guarded_call("GET", f"/crm/v3/lists/{lid}", params={"includeFilters": "true"})
     if code != 200:
         raise RuntimeError(_hs_failure(f"Reading list {lid}", code, res, "crm.lists.read"))
@@ -4004,6 +4042,23 @@ def copy_list(template_list_id: str, name: str, replace: Optional[Dict[str, str]
         return node
 
     new_branch = swap(tmpl.get("filterBranch"))
+    exclusive_ends: List[Dict] = []
+
+    def find_exclusive(node):
+        if isinstance(node, dict):
+            if node.get("upperBoundEndpointBehavior") == "EXCLUSIVE":
+                exclusive_ends.append(node)
+            for v in node.values():
+                find_exclusive(v)
+        elif isinstance(node, list):
+            for v in node:
+                find_exclusive(v)
+
+    find_exclusive(new_branch)
+    if exclusive_ends:
+        raise ValueError(f"the template has {len(exclusive_ends)} relative date-range filter(s) that HubSpot's API "
+                         "cannot create. A person duplicates this list in HubSpot (Lists, the list's Actions menu, "
+                         "Clone) and changes the values there.")
     missing = [o for o in replace if o not in found]
     if missing:
         raise ValueError(f"{missing} not found in the template list's filter values. Run with dry_run true to see "
@@ -4020,7 +4075,10 @@ def copy_list(template_list_id: str, name: str, replace: Optional[Dict[str, str]
         code, out = _guarded_call("POST", "/crm/v3/lists", body)
         if code not in (200, 201):
             raise RuntimeError(_hs_failure("Creating the list", code, out, "crm.lists.write"))
-        new_id = str(out.get("list", out).get("listId"))
+        new_id = out.get("list", out).get("listId")
+        if not new_id:
+            raise RuntimeError(f"HubSpot answered {code} but gave no list id; search for '{name}' in HubSpot.")
+        new_id = str(new_id)
         audit_log({"event": "copy_list", "status": "ok", **info, "new_id": new_id})
         return {"listId": new_id, "name": name, "replaced": found,
                 "edit_url": f"https://app.hubspot.com/contacts/{get_portal_id()}/objectLists/{new_id}"}
@@ -4051,8 +4109,11 @@ def create_properties(object_type: str, properties: List[Dict], dry_run: bool = 
     for prop in properties:
         if not isinstance(prop, dict) or not _PROP_NAME_RE.fullmatch(str(prop.get("name", ""))):
             raise ValueError("each property needs a name of lower-case letters, digits and _")
+        extra = sorted(set(prop) - _PROPERTY_KEYS)
+        if extra:
+            raise ValueError(f"a property may only set {sorted(_PROPERTY_KEYS)}; not allowed: {extra}")
         ft = str(prop.get("fieldType", "")) + str(prop.get("type", ""))
-        if "calculationFormula" in prop or re.search(r"calculation|rollup", ft, re.I):
+        if re.search(r"calculation|rollup", ft, re.I):
             raise ValueError(f"{prop['name']} is a calculated or rollup property; a person creates those in HubSpot")
     code, cur = _guarded_call("GET", f"/crm/v3/properties/{object_type}")
     if code != 200:

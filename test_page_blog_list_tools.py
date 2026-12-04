@@ -50,7 +50,8 @@ def _page(pid, state="PUBLISHED", text="<p>Old text</p>", publish_date="2025-01-
 
 LIVE, DRAFT = {}, {}
 CALLS = []
-STATE = {"next_id": 9000, "clone_state": "DRAFT", "post_raises": False}
+STATE = {"next_id": 9000, "clone_state": "DRAFT", "post_raises": False, "draft_gets": 0, "change_draft_after": None,
+         "variant_without_slots": False}
 
 
 def reset():
@@ -63,7 +64,8 @@ def reset():
     LIVE["400"] = {"id": "400", "name": "Template post", "state": "PUBLISHED", "currentlyPublished": True,
                    "postBody": "<p>Old</p>", "htmlTitle": "Old", "contentGroupId": "77"}
     DRAFT["400"] = copy.deepcopy(LIVE["400"])
-    STATE.update(next_id=9000, clone_state="DRAFT", post_raises=False)
+    STATE.update(next_id=9000, clone_state="DRAFT", post_raises=False, draft_gets=0, change_draft_after=None,
+                 variant_without_slots=False)
 
 
 LIST_500 = {"list": {"listId": "500", "name": "Webinar Nov", "objectTypeId": "0-1", "processingType": "DYNAMIC",
@@ -101,6 +103,10 @@ def _get(url, *a, params=None, **k):
             rest = p[len(base) + 1:]
             pid, _, tail = rest.partition("/")
             store = DRAFT if tail == "draft" else LIVE
+            if tail == "draft" and pid == "100":
+                STATE["draft_gets"] += 1
+                if STATE["change_draft_after"] and STATE["draft_gets"] > STATE["change_draft_after"]:
+                    DRAFT["100"]["htmlTitle"] = "Someone saved meanwhile"
             return _Resp(200, copy.deepcopy(store[pid])) if pid in store else _Resp(404, {"message": "nope"})
     if p == "/cms/v3/blogs/posts":
         return _Resp(200, {"results": [LIVE["400"]]})
@@ -129,6 +135,8 @@ def _post(url, *a, json=None, **k):
         nid = _new_id()
         LIVE[nid] = dict(copy.deepcopy(LIVE[json["contentId"]]), id=nid, name=json["variationName"],
                          currentState="DRAFT", published=False)
+        if STATE["variant_without_slots"]:
+            LIVE[nid]["layoutSections"] = {}
         DRAFT[nid] = copy.deepcopy(LIVE[nid])
         return _Resp(201, {"id": nid})
     if p == "/crm/v3/lists/search":
@@ -255,6 +263,27 @@ def main():
     ok, err = call("edit_page_draft", {"page_id": "100", "slots": {}})
     check("an empty edit is refused", not ok and "nothing to change" in err)
 
+    reset(); CALLS.clear()
+    STATE["change_draft_after"] = 1
+    ok, err = call("edit_page_draft", {"page_id": "100", "slots": {TEXT_KEY: "x"}})
+    check("if the draft changes between the check and the write, nothing is written",
+          not ok and "changed while" in err and not writes(), err[:120])
+    STATE["change_draft_after"] = None
+
+    print("\n-- Text safety")
+    reset(); CALLS.clear()
+    ok, res = call("create_page_draft", {"template_page_id": "100", "name": "ZZZ TEST",
+                                         "slots": {TEXT_KEY: '[x](https://a.example/"onmouseover="alert(1))'}})
+    t = text_of(DRAFT[res["id"]]) if ok else ""
+    check("a link with a quote in its address is not turned into a link", ok and "<a " not in t and 'href="' not in t, t[:120])
+    for bad in ('<p>x</p><script>alert(1)</script>', '<p onclick="x()">x</p>', '<a href="javascript:x()">x</a>',
+                '<iframe src="https://e.example"></iframe>'):
+        CALLS.clear()
+        ok, err = call("create_page_draft", {"template_page_id": "100", "name": "ZZZ TEST", "slots": {TEXT_KEY: bad}})
+        check(f"unsafe HTML refused before any write: {bad[:24]}", not ok and "script" in err and not writes(), err[:100])
+    ok, err = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "<p>a</p><script>x</script>"})
+    check("unsafe HTML refused in a blog body", not ok and "script" in err)
+
     print("\n-- create_ab_variant")
     reset(); CALLS.clear()
     ok, err = call("create_ab_variant", {"page_id": "100", "variation_name": "ZZZ TEST B", "slots": {TEXT_KEY: "B"}})
@@ -265,6 +294,12 @@ def main():
     check("with agreement it makes the variant and fills it", ok and all(res["checks"].values()), str(res)[:200])
     check("writes: the variation, then the variant's draft only",
           [c[0] + " " + c[1] for c in writes()] == [f"POST {LP}/ab-test/create-variation", f"PATCH {LP}/{vid}/draft"])
+    STATE["variant_without_slots"] = True
+    ok, err = call("create_ab_variant", {"page_id": "100", "variation_name": "ZZZ TEST B2", "slots": {TEXT_KEY: "B"},
+                                         "live_page_enters_test_mode_agreed": True})
+    check("if the new variant lacks the slots, the error says the page is in test mode and links the variant",
+          not ok and "A/B test mode" in err and "/editor/" in err, err[:160])
+    STATE["variant_without_slots"] = False
     ok, err = call("create_ab_variant", {"page_id": "102", "variation_name": "x", "live_page_enters_test_mode_agreed": True})
     check("refused on a page that is not published", not ok and "is DRAFT" in err)
 
@@ -280,6 +315,11 @@ def main():
     CALLS.clear()
     ok, err = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "x"})
     check("a published copy stops the tool before it writes the article",
+          not ok and "not an unpublished draft" in err and not [c for c in writes() if c[0] == "PATCH"])
+    STATE["clone_state"] = "SCHEDULED"
+    CALLS.clear()
+    ok, err = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "x"})
+    check("a scheduled copy also stops the tool before it writes the article",
           not ok and "not an unpublished draft" in err and not [c for c in writes() if c[0] == "PATCH"])
     STATE["clone_state"] = "DRAFT"
     ok, err = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "  "})
@@ -300,8 +340,19 @@ def main():
     CALLS.clear()
     ok, err = call("copy_list", {"template_list_id": "500", "name": "ZZZ TEST", "replace": {"2025-01": "2025-02"}})
     check("a value not in the filters stops before anything is created", not ok and "not found" in err and not writes())
+    ok, err = call("copy_list", {"template_list_id": "500", "name": "ZZZ TEST", "replace": {"": "x"}})
+    check("an empty old value is refused", not ok and "empty old value" in err)
     ok, res = call("copy_list", {"template_list_id": "500", "name": "ZZZ TEST", "dry_run": True})
     check("dry run shows the filters and creates nothing", ok and "createdate" in res["filters"] and not writes())
+
+    LIST_500["list"]["filterBranch"]["filters"].append(
+        {"property": "lastorderdate", "operation": {"operator": "IS_BETWEEN", "lowerBoundEndpointBehavior": "INCLUSIVE",
+                                                    "upperBoundEndpointBehavior": "EXCLUSIVE", "type": "TIME_RANGED"}})
+    CALLS.clear()
+    ok, err = call("copy_list", {"template_list_id": "500", "name": "ZZZ TEST"})
+    check("a relative date range HubSpot's API cannot create stops the copy before any call",
+          not ok and "duplicates this list in HubSpot" in err and not writes(), err[:140])
+    LIST_500["list"]["filterBranch"]["filters"].pop()
 
     print("\n-- create_properties")
     CALLS.clear()
@@ -311,8 +362,10 @@ def main():
           and [c[1] for c in writes()] == ["/crm/v3/properties/deals"], str(res)[:120])
     for bad, why in (({**prop, "name": "existing_prop"}, "already exist"),
                      ({**prop, "fieldType": "calculation_equation"}, "calculated"),
-                     ({**prop, "calculationFormula": "a+b"}, "calculated"),
-                     ({**prop, "name": "Bad Name"}, "lower-case")):
+                     ({**prop, "calculationFormula": "a+b"}, "not allowed"),
+                     ({**prop, "name": "Bad Name"}, "lower-case"),
+                     ({**prop, "hasUniqueValue": True}, "not allowed"),
+                     ({**prop, "CalculationFormula": "a+b"}, "not allowed")):
         CALLS.clear()
         ok, err = call("create_properties", {"object_type": "deals", "properties": [bad]})
         check(f"refused: {why}", not ok and why in err and not writes(), err[:100])
@@ -348,6 +401,9 @@ def main():
         ("change a list's filters", "PUT", "/crm/v3/lists/500/update-list-filters", {}, frozenset()),
         ("PATCH an existing property", "PATCH", "/crm/v3/properties/deals/existing_prop", {"label": "x"}, frozenset()),
         ("a calculated property", "POST", "/crm/v3/properties/deals", {"name": "c", "fieldType": "calculation_equation"}, frozenset()),
+        ("a property key off the list", "POST", "/crm/v3/properties/deals", {"name": "c", "hasUniqueValue": True}, frozenset()),
+        ("an existing page's draft changing its address", "PATCH", f"{LP}/100/draft", {"slug": "new"}, frozenset({"100"})),
+        ("an existing page's draft changing its name", "PATCH", f"{LP}/100/draft", {"name": "new"}, frozenset({"100"})),
         ("a property on another object", "POST", "/crm/v3/properties/0-1", {"name": "c"}, frozenset()),
         ("write a CRM record", "POST", "/crm/v3/objects/contacts", {}, frozenset()),
     ]
@@ -359,6 +415,11 @@ def main():
         except server.GuardRefused:
             refused = True
         check(f"refused: {label}", refused and not CALLS)
+
+    CALLS.clear()
+    DRAFT["9001"] = {}
+    g("PATCH", f"{LP}/9001/draft", {"slug": "zzz", "name": "ZZZ"}, writable_ids=frozenset({"9001"}), new_copy=True)
+    check("allowed: a new copy's draft may set its name and address", len(CALLS) == 1)
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
