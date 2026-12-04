@@ -3072,6 +3072,360 @@ def compose_email_draft(layout: Dict, brand: Optional[str] = None, email_name: O
     return result
 
 
+# ---------------------------------------------------------------------------------------
+# Forms and workflows (task VND-11). Taken from the HubSpot builder (vendor-replacement-tools,
+# hubspot_builder/hsb.py, commands `form` and `workflow`). A form is always a NEW form, copied
+# from an existing one; a workflow is always created switched off. These tools never change,
+# publish, send, delete or switch on anything: _guarded_call refuses those calls before they
+# leave the server, whatever the caller asks.
+# ---------------------------------------------------------------------------------------
+_HS_API = "https://api.hubapi.com"
+# The only HubSpot calls these tools may make. Form ids are GUIDs; workflow ids are numbers.
+_FW_ALLOWED = [
+    ("GET", r"/marketing/v3/forms/?"),
+    ("GET", r"/marketing/v3/forms/[0-9A-Za-z-]+"),
+    ("GET", r"/automation/v4/flows/?"),
+    ("GET", r"/automation/v4/flows/[0-9]+"),
+    ("POST", r"/marketing/v3/forms/?"),
+    ("POST", r"/automation/v4/flows/?"),
+]
+# Words that mark a publish, send, schedule or go-live call (as in the builder).
+_FW_FORBIDDEN = re.compile(r"publish|push-live|schedule|/send|/reset", re.I)
+# Fields HubSpot sets itself; dropped when a form or workflow is copied.
+_FW_STRIP = ("id", "createdAt", "updatedAt", "archivedAt", "revisionId", "uuid", "crmObjectCreationStatus")
+
+
+class GuardRefused(Exception):
+    """A HubSpot call the form and workflow tools are not allowed to make."""
+
+
+def _guarded_call(method: str, path: str, body: Optional[Dict] = None, params: Optional[Dict] = None):
+    """Make one HubSpot call for the form and workflow tools, or refuse it before it is sent.
+
+    Refused: any method other than GET and POST; any path off _FW_ALLOWED; any publish, send,
+    schedule or reset path; a workflow POST whose body does not say isEnabled false; and dot
+    segments or backslashes in a path. Returns (status_code, json_dict).
+    """
+    if ".." in path or "%2e" in path.lower() or "\\" in path:
+        raise GuardRefused(f"{path}: dot segments and backslashes are not allowed in a path")
+    if method != "GET" and _FW_FORBIDDEN.search(path):
+        raise GuardRefused(f"{method} {path}: publish, send and schedule calls are not allowed")
+    if not any(m == method and re.fullmatch(p, path) for m, p in _FW_ALLOWED):
+        raise GuardRefused(f"{method} {path}: not on the list of calls the form and workflow tools may make")
+    if path.startswith("/automation/") and method == "POST":
+        if not isinstance(body, dict) or body.get("isEnabled") is not False:
+            raise GuardRefused("a workflow must be created with isEnabled false")
+    kwargs: Dict = {"headers": get_hubspot_headers(), "timeout": 30}
+    if params:
+        kwargs["params"] = params
+    if method == "GET":
+        r = requests.get(_HS_API + path, **kwargs)
+    else:
+        r = requests.post(_HS_API + path, json=body, **kwargs)
+    try:
+        data = r.json() if r.text else {}
+    except ValueError:
+        data = {"raw": r.text[:300]}
+    return r.status_code, data if isinstance(data, dict) else {"raw": data}
+
+
+def _hs_failure(what: str, code: int, data: Dict, scope: str) -> str:
+    msg = f"{what} failed: HubSpot answered {code} {data.get('message', '')}".strip()
+    if code == 403 or data.get("category") == "MISSING_SCOPES":
+        msg += (f". The server's HubSpot private app may lack the `{scope}` scope; "
+                "a HubSpot super admin adds it in Settings, Integrations, Private apps.")
+    return msg
+
+
+def _form_field_names(form: Dict) -> List[str]:
+    return [f.get("name") for g in form.get("fieldGroups", []) for f in g.get("fields", [])]
+
+
+def _apply_form_changes(body: Dict, field_labels: Dict, remove_fields: List, required: Dict,
+                        hidden: Dict, field_options: Dict, add_fields: List) -> Dict:
+    """Change the copied form's fields. Raises on any field name the template does not have."""
+    groups = body.get("fieldGroups", [])
+    names = _form_field_names(body)
+    asked = (list(field_labels) + list(remove_fields) + list(required) + list(hidden)
+             + list(field_options) + [x.get("after") for x in add_fields])
+    unknown = sorted({str(n) for n in asked if n not in names})
+    if unknown:
+        raise ValueError(f"fields {unknown} are not on the template form. Its fields are: {names}")
+    for g in groups:
+        for f in g.get("fields", []):
+            n = f.get("name")
+            if n in field_labels:
+                f["label"] = field_labels[n]
+            if n in required:
+                f["required"] = bool(required[n])
+            if n in hidden:
+                f["hidden"] = bool(hidden[n])
+            if n in field_options:
+                if "options" not in f:
+                    raise ValueError(f"field {n} has no options to change (type {f.get('fieldType')})")
+                f["options"] = [{"label": o["label"], "value": o["value"], "displayOrder": i, "description": ""}
+                                for i, o in enumerate(field_options[n])]
+    for add in add_fields:
+        if not isinstance(add.get("field"), dict) or not add["field"].get("name"):
+            raise ValueError("each add_fields item needs 'after' (a field name) and 'field' (HubSpot field JSON with a name)")
+        extra = sorted(set(add["field"]) - _ADD_FIELD_KEYS)
+        if extra:
+            raise ValueError(f"an added field may only set {sorted(_ADD_FIELD_KEYS)}; not allowed: {extra}")
+        for g in groups:
+            ns = [f.get("name") for f in g.get("fields", [])]
+            if add["after"] in ns:
+                g["fields"].insert(ns.index(add["after"]) + 1, add["field"])
+                break
+    gone = set(remove_fields)
+    for g in groups:
+        g["fields"] = [f for f in g.get("fields", []) if f.get("name") not in gone]
+    body["fieldGroups"] = [g for g in groups if g.get("fields")]
+    return body
+
+
+def _flow_run_order(flow: Dict) -> List[Dict]:
+    """A workflow's actions in the order it runs them. Raises if the workflow branches."""
+    acts = {str(x.get("actionId")): x for x in flow.get("actions", [])}
+    order, nxt, seen = [], str(flow.get("startActionId", "")), set()
+    while nxt in acts and nxt not in seen:
+        seen.add(nxt)
+        act = acts[nxt]
+        order.append(act)
+        nxt = str((act.get("connection") or {}).get("nextActionId", ""))
+    if len(order) != len(acts):
+        raise ValueError("the template workflow branches or has steps off the main path. "
+                         "Pick a straight-line template, or build this one in HubSpot.")
+    return order
+
+
+_FORM_ID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")
+_FLOW_ID_RE = re.compile(r"[0-9]{1,20}")
+# Keys a caller may set on a field added with add_fields. Anything else (for example a
+# default value that would write a CRM property) is refused.
+_ADD_FIELD_KEYS = {"name", "label", "fieldType", "objectTypeId", "required", "hidden",
+                   "placeholder", "description", "options", "validation"}
+
+
+def _check_id(value, pattern, what: str) -> str:
+    v = str(value or "").strip()
+    if not pattern.fullmatch(v):
+        raise ValueError(f"{what} must be a HubSpot id (got {v!r})")
+    return v
+
+
+def _check_new_name(name: str) -> str:
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("a name is required")
+    return name
+
+
+@mcp.tool()
+def list_forms(search: Optional[str] = None, limit: int = 50, after: Optional[str] = None) -> Dict:
+    """
+    READ-ONLY. List HubSpot forms, to pick one to copy with create_form.
+
+    Args:
+        search: Optional case-insensitive text matched against the form name (on each fetched page).
+        limit: Max forms to fetch (default 50, capped at 100).
+        after: Optional pagination cursor from a previous call's `next_after`.
+
+    Returns:
+        Dict {count, forms: [{id, name, formType, createdAt, updatedAt, fields: [field names]}], next_after}.
+    """
+    params: Dict = {"limit": max(1, min(int(limit), 100))}
+    if after:
+        params["after"] = after
+    code, data = _guarded_call("GET", "/marketing/v3/forms", params=params)
+    if code != 200:
+        raise RuntimeError(_hs_failure("Reading forms", code, data, "forms"))
+    forms = [{"id": f.get("id"), "name": f.get("name"), "formType": f.get("formType"),
+              "createdAt": f.get("createdAt"), "updatedAt": f.get("updatedAt"),
+              "fields": _form_field_names(f)} for f in data.get("results", [])]
+    if search:
+        forms = [f for f in forms if search.lower() in (f.get("name") or "").lower()]
+    return {"count": len(forms), "forms": forms,
+            "next_after": (data.get("paging") or {}).get("next", {}).get("after")}
+
+
+@mcp.tool()
+def create_form(
+    template_form_id: str,
+    name: str,
+    field_labels: Optional[Dict[str, str]] = None,
+    remove_fields: Optional[List[str]] = None,
+    required: Optional[Dict[str, bool]] = None,
+    hidden: Optional[Dict[str, bool]] = None,
+    field_options: Optional[Dict[str, List[Dict[str, str]]]] = None,
+    add_fields: Optional[List[Dict]] = None,
+    redirect_url: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict:
+    """
+    Create a NEW HubSpot form by copying an existing one under a new name, with field changes.
+
+    Never changes the template or any other existing form. A form has no draft state in HubSpot:
+    the new form does nothing until a person places it on a page and publishes that page.
+    Use list_forms to find the template and its field names. Run with dry_run=True first to see
+    the fields the new form will have.
+
+    Args:
+        template_form_id: Id of the form to copy (from list_forms).
+        name: Name of the new form. Test forms start with "ZZZ TEST".
+        field_labels: {field name: new label}.
+        remove_fields: Field names to leave out.
+        required: {field name: true/false}.
+        hidden: {field name: true/false}.
+        field_options: {field name: [{"label": ..., "value": ...}]} for a dropdown, radio or checkbox field.
+        add_fields: [{"after": field name, "field": HubSpot field JSON}] to add a field after another.
+        redirect_url: Optional page to send people to after they submit.
+        dry_run: When True, build the new form and return its fields without creating anything.
+
+    Returns:
+        Dict {id, name, edit_url, fields} (or {dry_run: true, name, fields} on a dry run).
+    """
+    name = _check_new_name(name)
+    tid = _check_id(template_form_id, _FORM_ID_RE, "template_form_id")
+    if redirect_url and not re.fullmatch(r"https://[^\s\"'<>]+", redirect_url.strip()):
+        raise ValueError("redirect_url must be a full https:// address")
+    code, tmpl = _guarded_call("GET", f"/marketing/v3/forms/{tid}")
+    if code != 200:
+        raise RuntimeError(_hs_failure("Reading the template form", code, tmpl, "forms"))
+    body = {k: v for k, v in tmpl.items() if k not in _FW_STRIP}
+    body["name"] = name
+    # HubSpot's forms API requires createdAt on a new form (400 "required fields were not
+    # set: [createdAt]" without it, tested 4 Dec 2026). The copy gets the time of creation.
+    body["createdAt"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    if redirect_url:
+        if not isinstance(body.get("configuration"), dict):
+            body["configuration"] = {}
+        body["configuration"]["postSubmitAction"] = {"type": "redirect_url", "value": redirect_url.strip()}
+    _apply_form_changes(body, field_labels or {}, remove_fields or [], required or {}, hidden or {},
+                        field_options or {}, add_fields or [])
+    fields = _form_field_names(body)
+    if dry_run:
+        return {"dry_run": True, "name": name, "template_form_id": tid, "fields": fields}
+    audit_log({"event": "create_form", "status": "attempt", "template_form_id": tid, "name": name})
+    try:
+        code, res = _guarded_call("POST", "/marketing/v3/forms", body)
+    except Exception as exc:
+        audit_log({"event": "create_form", "status": "error", "template_form_id": tid, "name": name,
+                   "error": f"{type(exc).__name__}: {exc}"[:300],
+                   "note": "HubSpot may have created the form; search for the name before retrying"})
+        raise
+    if code not in (200, 201) or not res.get("id"):
+        audit_log({"event": "create_form", "status": "error", "template_form_id": tid, "name": name,
+                   "error": f"HTTP {code} {res.get('message', '')}"[:300]})
+        raise RuntimeError(_hs_failure("Creating the form", code, res, "forms"))
+    fid = str(res["id"])
+    edit_url = f"https://app.hubspot.com/forms/{get_portal_id()}/editor/{fid}/edit/form"
+    audit_log({"event": "create_form", "status": "ok", "template_form_id": tid, "new_id": fid, "name": name})
+    return {"id": fid, "name": name, "edit_url": edit_url, "fields": fields,
+            "note": "A new form. It is on no page until a person places it on one and publishes that page."}
+
+
+@mcp.tool()
+def list_workflows(search: Optional[str] = None, limit: int = 50, after: Optional[str] = None) -> Dict:
+    """
+    READ-ONLY. List HubSpot workflows, to pick one to copy with create_workflow.
+
+    Args:
+        search: Optional case-insensitive text matched against the workflow name (on each fetched page).
+        limit: Max workflows to fetch (default 50, capped at 100).
+        after: Optional pagination cursor from a previous call's `next_after`.
+
+    Returns:
+        Dict {count, workflows: [{id, name, isEnabled, objectTypeId, createdAt, updatedAt}], next_after}.
+    """
+    params: Dict = {"limit": max(1, min(int(limit), 100))}
+    if after:
+        params["after"] = after
+    code, data = _guarded_call("GET", "/automation/v4/flows", params=params)
+    if code != 200:
+        raise RuntimeError(_hs_failure("Reading workflows", code, data, "workflows.all.read"))
+    flows = [{"id": f.get("id"), "name": f.get("name"), "isEnabled": f.get("isEnabled"),
+              "objectTypeId": f.get("objectTypeId"), "createdAt": f.get("createdAt"),
+              "updatedAt": f.get("updatedAt")} for f in data.get("results", [])]
+    if search:
+        flows = [f for f in flows if search.lower() in (f.get("name") or "").lower()]
+    return {"count": len(flows), "workflows": flows,
+            "next_after": (data.get("paging") or {}).get("next", {}).get("after")}
+
+
+@mcp.tool()
+def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[str]] = None,
+                    dry_run: bool = False) -> Dict:
+    """
+    Create a NEW HubSpot workflow by copying an existing one, always SWITCHED OFF.
+
+    Never changes the template or any other workflow, and never switches a workflow on. A person
+    checks the new workflow in HubSpot and switches it on there. The template must run in a
+    straight line (no branches). If the template sends emails, email_ids must list the new
+    emails, one per send step, in the order the workflow sends them; the copy then sends those
+    emails instead of the template's. Run with dry_run=True first to see the steps.
+
+    Args:
+        template_flow_id: Id of the workflow to copy (from list_workflows).
+        name: Name of the new workflow. Test workflows start with "ZZZ TEST".
+        email_ids: HubSpot email ids for the send steps, in run order.
+        dry_run: When True, build the copy and return its steps without creating anything.
+
+    Returns:
+        Dict {id, name, switched_off, edit_url, steps} (or {dry_run: true, name, steps} on a dry run).
+    """
+    name = _check_new_name(name)
+    tid = _check_id(template_flow_id, _FLOW_ID_RE, "template_flow_id")
+    code, tmpl = _guarded_call("GET", f"/automation/v4/flows/{tid}")
+    if code != 200:
+        raise RuntimeError(_hs_failure("Reading the template workflow", code, tmpl, "workflows.all.read"))
+    body = {k: v for k, v in tmpl.items() if k not in _FW_STRIP}
+    body["name"] = name
+    body["isEnabled"] = False
+    order = _flow_run_order(body)
+    sends = [act for act in order if "content_id" in (act.get("fields") or {})]
+    ids = [_check_id(i, _FLOW_ID_RE, "each email id") for i in (email_ids or [])]
+    if sends and not ids:
+        raise ValueError(f"the template sends {len(sends)} email(s), so email_ids must list the new emails. "
+                         "A copy without them would send the template's existing emails.")
+    if len(ids) != len(sends):
+        raise ValueError(f"the template sends {len(sends)} email(s); email_ids lists {len(ids)}. "
+                         "Pick a template with the same number of send steps, or change email_ids.")
+    for act, eid in zip(sends, ids):
+        act["fields"]["content_id"] = eid
+    steps = [{"actionTypeId": a.get("actionTypeId"),
+              **({"email_id": a["fields"]["content_id"]} if "content_id" in (a.get("fields") or {}) else {})}
+             for a in order]
+    if dry_run:
+        return {"dry_run": True, "name": name, "template_flow_id": tid, "switched_off": True, "steps": steps}
+    audit_log({"event": "create_workflow", "status": "attempt", "template_flow_id": tid, "name": name,
+               "email_ids": ids})
+    try:
+        code, res = _guarded_call("POST", "/automation/v4/flows", body)
+    except Exception as exc:
+        audit_log({"event": "create_workflow", "status": "error", "template_flow_id": tid, "name": name,
+                   "error": f"{type(exc).__name__}: {exc}"[:300],
+                   "note": "HubSpot may have created the workflow; search for the name before retrying"})
+        raise
+    if code not in (200, 201) or not res.get("id"):
+        audit_log({"event": "create_workflow", "status": "error", "template_flow_id": tid, "name": name,
+                   "error": f"HTTP {code} {res.get('message', '')}"[:300]})
+        raise RuntimeError(_hs_failure("Creating the workflow", code, res, "workflows.all.write"))
+    fid = str(res["id"])
+    try:
+        code, back = _guarded_call("GET", f"/automation/v4/flows/{fid}")
+    except Exception as exc:  # the workflow exists: record its id whatever happens here
+        code, back = 0, {"message": f"{type(exc).__name__}: {exc}"[:200]}
+    off = code == 200 and back.get("isEnabled") is False
+    edit_url = f"https://app.hubspot.com/workflows/{get_portal_id()}/platform/flow/{fid}/edit"
+    audit_log({"event": "create_workflow", "status": "ok" if off else "check_failed", "template_flow_id": tid,
+               "new_id": fid, "name": name, "email_ids": ids, "switched_off": off})
+    result = {"id": fid, "name": name, "switched_off": off, "edit_url": edit_url, "steps": steps}
+    if not off:
+        result["warning"] = ("HubSpot does not report this workflow as switched off. "
+                             "Open it in HubSpot now and switch it off.")
+    return result
+
+
 def main():
     """Main entry point"""
     load_config()
