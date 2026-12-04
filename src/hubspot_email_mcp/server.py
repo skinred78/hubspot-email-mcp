@@ -3489,19 +3489,12 @@ def _inline_md(text: str) -> str:
     return t
 
 
-_UNSAFE_HTML = re.compile(r"<\s*(script|iframe|object|embed|style)\b|\bon[a-z]+\s*=|javascript:", re.I)
-
-
 def _render_md(md: str, style_paragraphs: bool = False) -> str:
     """Small Markdown subset: blank line = new paragraph, line break kept, '- ' = list, a
-    one-line paragraph starting '## ', '### ' or '#### ' = heading. Text starting with '<' is
-    used as HTML."""
+    one-line paragraph starting '## ', '### ' or '#### ' = heading. Raw HTML is not accepted: every
+    character is escaped, so tags show as text (the builder's HTML pass-through is dropped, because
+    a blocklist cannot make caller HTML safe in a draft a person later publishes)."""
     md = (md or "").strip("\n")
-    if md.lstrip().startswith("<"):
-        if _UNSAFE_HTML.search(md):
-            raise ValueError("the HTML has a script, an embedded frame, an event handler or a javascript: link, "
-                             "which these tools do not put in a draft")
-        return md
     out = []
     for block in re.split(r"\n\s*\n", md):
         lines = block.split("\n")
@@ -3926,7 +3919,7 @@ def create_blog_draft(template_post_id: str, name: str, body: str, html_title: O
     Args:
         template_post_id: The post to copy (from list_blog_posts).
         name: Title of the new post. Test posts start with "ZZZ TEST".
-        body: The article, in the small Markdown subset (see create_page_draft) or as HTML.
+        body: The article, in the small Markdown subset (see create_page_draft). HTML is shown as text.
         html_title, slug, meta_description, post_summary: Optional settings for the draft.
         dry_run: When True, return the rendered body and create nothing.
 

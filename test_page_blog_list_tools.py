@@ -276,13 +276,16 @@ def main():
                                          "slots": {TEXT_KEY: '[x](https://a.example/"onmouseover="alert(1))'}})
     t = text_of(DRAFT[res["id"]]) if ok else ""
     check("a link with a quote in its address is not turned into a link", ok and "<a " not in t and 'href="' not in t, t[:120])
-    for bad in ('<p>x</p><script>alert(1)</script>', '<p onclick="x()">x</p>', '<a href="javascript:x()">x</a>',
-                '<iframe src="https://e.example"></iframe>'):
-        CALLS.clear()
-        ok, err = call("create_page_draft", {"template_page_id": "100", "name": "ZZZ TEST", "slots": {TEXT_KEY: bad}})
-        check(f"unsafe HTML refused before any write: {bad[:24]}", not ok and "script" in err and not writes(), err[:100])
-    ok, err = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "<p>a</p><script>x</script>"})
-    check("unsafe HTML refused in a blog body", not ok and "script" in err)
+    for bad in ('<p>x</p><script>alert(1)</script>', '<p onclick="x()">x</p>', '<a href="java&#115;cript:x()">x</a>',
+                '<svg/onload=alert(1)>'):
+        reset()
+        ok, res = call("create_page_draft", {"template_page_id": "100", "name": "ZZZ TEST", "slots": {TEXT_KEY: bad}})
+        t = text_of(DRAFT[res["id"]]) if ok else ""
+        check(f"HTML is escaped, never passed through: {bad[:24]}", ok and "<script" not in t and "<svg" not in t
+              and "<a " not in t and "<p onclick" not in t and "&lt;" in t, t[:80])
+    reset()
+    ok, res = call("create_blog_draft", {"template_post_id": "400", "name": "ZZZ TEST", "body": "<p>a</p><script>x</script>"})
+    check("HTML is escaped in a blog body", ok and "<script" not in DRAFT[res["id"]]["postBody"])
 
     print("\n-- create_ab_variant")
     reset(); CALLS.clear()
