@@ -30,6 +30,36 @@ _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 _MAX_PENDING_SIGNINS = 1000  # sign-ins started but not finished (10-minute expiry)
 
 
+_MIN_PERSON_KEY_LEN = 32
+_PERSON_NAME_RE = re.compile(r"[a-z][a-z0-9._-]{0,39}")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _parse_person_keys(raw: str) -> Dict[str, str]:
+    """Parse "name=hash" entries. A malformed or repeated entry is skipped with a warning that
+    names its position and never prints the hash."""
+    keys: Dict[str, str] = {}
+    for i, entry in enumerate(re.split(r"[,;\n]", raw or ""), start=1):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, sep, key_hash = entry.partition("=")
+        name, key_hash = name.strip().lower(), key_hash.strip().lower()
+        if not sep or not _PERSON_NAME_RE.fullmatch(name) or not _SHA256_HEX_RE.fullmatch(key_hash):
+            logger.warning(f"HUBSPOT_EMAIL_MCP_PERSON_KEYS entry {i} is not 'name=<64 hex characters>'; skipped")
+            continue
+        if name in keys:
+            logger.warning(f"HUBSPOT_EMAIL_MCP_PERSON_KEYS has the name '{name}' twice; the later entry is skipped")
+            continue
+        if key_hash in keys.values():
+            logger.warning(f"HUBSPOT_EMAIL_MCP_PERSON_KEYS entry {i} ('{name}') repeats another entry's key; skipped")
+            continue
+        keys[name] = key_hash
+    if keys:
+        logger.info(f"Per-person keys loaded for: {', '.join(sorted(keys))}")
+    return keys
+
+
 class _SimpleOAuthProvider:
     """Minimal in-memory OAuth 2.0 authorization server for Claude.ai connector auth.
 
@@ -59,6 +89,12 @@ class _SimpleOAuthProvider:
         # no /callback. The interactive Claude.ai OAuth path is unaffected. Read-only at the
         # transport layer; tool-level behaviour is identical to an OAuth-authenticated client.
         self._static_token = os.environ.get("HUBSPOT_EMAIL_MCP_STATIC_TOKEN", "").strip()
+        # Named per-person keys (task VND-15): HUBSPOT_EMAIL_MCP_PERSON_KEYS holds entries
+        # "name=<sha256 hex of the key>", separated by commas, semicolons or new lines. Only the
+        # hash is stored on the server; the key itself is never set here. A request whose bearer
+        # key hashes to an entry is accepted and audited as "key:<name>". Removing an entry
+        # removes that one key.
+        self._person_keys = _parse_person_keys(os.environ.get("HUBSPOT_EMAIL_MCP_PERSON_KEYS", ""))
         # Optional durable store for OAuth registrations + tokens. Without it, the dicts
         # above live only in memory and every Railway restart/redeploy wipes them, forcing
         # each Claude.ai / Desktop user to remove-and-re-add the connector. Point
@@ -378,7 +414,7 @@ class _SimpleOAuthProvider:
             return existing
         # Headless / service-token path: a pre-shared static bearer that bypasses the
         # interactive browser OAuth flow. Constant-time compare to avoid timing leaks.
-        if self._static_token and secrets.compare_digest(token, self._static_token):
+        if self._static_token and secrets.compare_digest(token.encode("utf-8"), self._static_token.encode("utf-8")):
             from mcp.server.auth.provider import AccessToken
             return AccessToken(
                 token=token,
@@ -387,7 +423,23 @@ class _SimpleOAuthProvider:
                 expires_at=None,
                 subject="static-token",
             )
+        name = self._person_key_name(token)
+        if name:
+            from mcp.server.auth.provider import AccessToken
+            return AccessToken(token=token, client_id="person-key", scopes=[], expires_at=None, subject=f"key:{name}")
         return None
+
+    def _person_key_name(self, token: str):
+        """The name of the per-person key this bearer matches, or None. Keys shorter than
+        _MIN_PERSON_KEY_LEN are never accepted. Every entry is compared, in constant time."""
+        if not self._person_keys or len(token) < _MIN_PERSON_KEY_LEN:
+            return None
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        match = None
+        for name, key_hash in self._person_keys.items():
+            if secrets.compare_digest(digest, key_hash):
+                match = name
+        return match
 
     async def revoke_token(self, token) -> None:
         from mcp.server.auth.provider import AccessToken

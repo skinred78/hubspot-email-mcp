@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Make a key for the HubSpot server</title>
+<style>
+  body { font: 16px/1.5 -apple-system, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; }
+  h1 { font-size: 22px; }
+  label { display: block; font-weight: 600; margin-top: 20px; }
+  input, output { font: 14px ui-monospace, Menlo, Consolas, monospace; width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #999; border-radius: 4px; }
+  output { display: block; min-height: 22px; background: #f4f4f4; word-break: break-all; }
+  button { font: inherit; margin-top: 12px; padding: 8px 14px; border: 1px solid #333; border-radius: 4px; background: #fff; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #1d5fd6; outline-offset: 2px; }
+  .note { color: #444; font-size: 14px; }
+  .error { color: #a40000; }
+</style>
+</head>
+<body>
+<main>
+<h1>Make a key for the HubSpot server</h1>
+<p class="note">This page works only on this computer. It sends nothing anywhere and keeps nothing: close it when you are done.</p>
+
+<label for="name">1. Person's name (lower case, for example aya)</label>
+<input id="name" autocomplete="off" spellcheck="false" maxlength="40">
+
+<button id="make" type="button">2. Make a new key</button>
+<p class="note">To redo a key's Railway line, paste a key this page made earlier into box 3.</p>
+
+<label for="key">3. The key: save it in Bitwarden, then send it to the person with a Bitwarden Send</label>
+<input id="key" autocomplete="off" spellcheck="false">
+<button id="copykey" type="button">Copy the key</button>
+<p class="note">After you paste the key into Bitwarden, copy any other text so the key leaves your clipboard.</p>
+
+<label for="line">4. The Railway line: add it to HUBSPOT_EMAIL_MCP_PERSON_KEYS</label>
+<output id="line" aria-live="polite"></output>
+<button id="copyline" type="button">Copy the Railway line</button>
+<p id="msg" class="note" role="status"></p>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const msg = (text, bad) => { $("msg").textContent = text; $("msg").className = bad ? "note error" : "note"; };
+  const nameOk = (n) => /^[a-z][a-z0-9._-]{0,39}$/.test(n);
+
+  async function update() {
+    const name = $("name").value.trim().toLowerCase();
+    const key = $("key").value.trim();
+    $("line").textContent = "";
+    if (!key) return msg("");
+    if (!/^edz_[A-Za-z0-9_-]{43}$/.test(key)) return msg("Use a key made by this page ('Make a new key'). Other text is not accepted.", true);
+    if (!nameOk(name)) return msg("Type the person's name first: lower-case letters, digits, '.', '_' or '-'.", true);
+    const bytes = new TextEncoder().encode(key);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    $("line").textContent = `${name}=${hex}`;
+    msg("Ready. The line holds only the name and a fingerprint of the key, never the key.");
+  }
+
+  $("make").addEventListener("click", () => {
+    const raw = new Uint8Array(32);
+    crypto.getRandomValues(raw);
+    const b64 = btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    $("key").value = "edz_" + b64;
+    update();
+  });
+  $("name").addEventListener("input", update);
+  $("key").addEventListener("input", update);
+  const copy = async (text, what) => {
+    if (!text) return msg(`Nothing to copy yet.`, true);
+    try {
+      await navigator.clipboard.writeText(text);
+      msg(`${what} copied.`);
+    } catch (e) {
+      msg(`Copying did not work in this browser. Select the text and copy it by hand, or open this file in Chrome.`, true);
+    }
+  };
+  $("copykey").addEventListener("click", () => copy($("key").value.trim(), "The key"));
+  $("copyline").addEventListener("click", () => copy($("line").textContent, "The Railway line"));
+})();
+</script>
+</body>
+</html>

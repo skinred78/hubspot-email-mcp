@@ -52,6 +52,11 @@ OTHER_TENANT = "99999999-8888-7777-6666-555555555555"
 ENTRA_CLIENT_ID = "test-entra-client-id"
 ENTRA_SECRET = "throwaway-" + secrets.token_hex(16)
 STATIC_TOKEN = "throwaway-" + secrets.token_urlsafe(24)
+AYA_KEY = "throwaway-aya-" + secrets.token_urlsafe(32)
+MINA_KEY = "throwaway-mina-" + secrets.token_urlsafe(32)
+SHORT_KEY = "short-" + secrets.token_hex(4)  # under 32 characters: never accepted, even if listed
+_h = lambda k: hashlib.sha256(k.encode()).hexdigest()
+PERSON_KEYS = f"aya={_h(AYA_KEY)}, Mina={_h(MINA_KEY).upper()};\nbad entry;short={_h(SHORT_KEY)}"
 ALLOWED = "allowed.person@edanz.test"
 SECOND_ALLOWED = "second.person@edanz.test"
 STRANGER = "stranger@example.test"
@@ -73,6 +78,7 @@ os.environ.update({
     "HUBSPOT_AUDIT_LOG_PATH": AUDIT_PATH,
     "HUBSPOT_EMAIL_MCP_TEMPLATES_DIR": TEMPLATES_COPY,
     "HUBSPOT_EMAIL_MCP_STATIC_TOKEN": STATIC_TOKEN,
+    "HUBSPOT_EMAIL_MCP_PERSON_KEYS": PERSON_KEYS,
     "HUBSPOT_EMAIL_MCP_ENTRA_TENANT_ID": TENANT,
     "HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_ID": ENTRA_CLIENT_ID,
     "HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET": ENTRA_SECRET,
@@ -418,6 +424,56 @@ def main():
     tc = [a for a in audit_lines() if a.get("event") == "tool_call"]
     check("audit log records the static token caller", tc[-1].get("account") == "static-token",
           json.dumps({k: tc[-1].get(k) for k in ("account", "client_id", "tool")}))
+
+
+    print("\n-- Per-person keys (task VND-15)")
+    for who, key in (("aya", AYA_KEY), ("mina", MINA_KEY)):
+        sk = McpSession(key)
+        check(f"{who}'s key: MCP initialize", sk.initialize().status_code == 200)
+        status, body = sk.rpc("tools/call", {"name": "list_emails", "arguments": {}})
+        tc = [a for a in audit_lines() if a.get("event") == "tool_call"]
+        check(f"{who}'s key: list_emails runs and the audit line names key:{who}",
+              status == 200 and not body["result"].get("isError") and tc[-1].get("account") == f"key:{who}",
+              json.dumps(tc[-1] if tc else {})[:160])
+    r = McpSession(AYA_KEY + "x").initialize()
+    check("a wrong key is refused", r.status_code == 401, f"HTTP {r.status_code}")
+    r = McpSession(SHORT_KEY).initialize()
+    check("a key under 32 characters is refused even when its hash is listed", r.status_code == 401, f"HTTP {r.status_code}")
+    check("the malformed entry is skipped and the names are lower-cased",
+          sorted(provider._person_keys) == ["aya", "mina", "short"])
+    saved = os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"]
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = f"aya={_h(AYA_KEY)}"
+    p2 = server._SimpleOAuthProvider()
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = saved
+    removed = asyncio.run(p2.load_access_token(MINA_KEY))
+    kept = asyncio.run(p2.load_access_token(AYA_KEY))
+    check("removing one entry refuses that key alone", removed is None and kept is not None and kept.subject == "key:aya")
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = ""
+    p3 = server._SimpleOAuthProvider()
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = saved
+    check("with the setting empty, no person key works and the fixed key still does",
+          asyncio.run(p3.load_access_token(AYA_KEY)) is None
+          and asyncio.run(p3.load_access_token(STATIC_TOKEN)).subject == "static-token")
+    leaked = any(_h(k) in json.dumps(a) or k in json.dumps(a) for a in audit_lines() for k in (AYA_KEY, MINA_KEY))
+    check("no key or hash appears in the audit log", not leaked)
+    import logging as _logging
+    seen = []
+    class _Grab(_logging.Handler):
+        def emit(self, rec):
+            seen.append(rec.getMessage())
+    grab = _Grab()
+    server.logger.addHandler(grab)
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = f"aya={_h(AYA_KEY)},bad={_h(MINA_KEY)[:10]},dup={_h(AYA_KEY)},aya={_h(MINA_KEY)}"
+    p4 = server._SimpleOAuthProvider()
+    asyncio.run(p4.load_access_token(AYA_KEY))
+    os.environ["HUBSPOT_EMAIL_MCP_PERSON_KEYS"] = saved
+    server.logger.removeHandler(grab)
+    text = "\n".join(seen)
+    check("a repeated key and a repeated name are skipped", sorted(p4._person_keys) == ["aya"])
+    check("no key or hash, whole or in part, reaches the server log",
+          not any(x in text for x in (AYA_KEY, MINA_KEY, _h(AYA_KEY), _h(MINA_KEY), _h(MINA_KEY)[:10])), text[:200])
+    check("a non-ASCII bearer is refused, not an error",
+          asyncio.run(provider.load_access_token("caf\u00e9-" + "x" * 40)) is None)
 
     print("\n-- Tokens issued before the gate, and removed accounts, stop working")
     from mcp.server.auth.provider import AccessToken, RefreshToken
