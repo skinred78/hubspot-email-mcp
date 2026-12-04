@@ -116,6 +116,8 @@ def _get(url, *a, **k):
     if p == f"/marketing/v3/forms/{NULL_CONFIG_FORM_ID}":
         return _Resp(200, dict(copy.deepcopy(TEMPLATE_FORM), id=NULL_CONFIG_FORM_ID, configuration=None))
     if p.rstrip("/") == "/automation/v4/flows":
+        if STATE.get("flows_status", 200) != 200:
+            return _Resp(STATE["flows_status"], {"category": "MISSING_SCOPES", "message": "missing scope"})
         return _Resp(200, {"results": [STRAIGHT, BRANCHING]})
     for f in (STRAIGHT, BRANCHING, NO_EMAIL):
         if p == f"/automation/v4/flows/{f['id']}":
@@ -207,6 +209,11 @@ def main():
     ok, err = call("list_forms", {})
     check("a missing scope gives a plain message naming the scope", not ok and "`forms` scope" in err, err[:200])
     STATE["forms_status"] = 200
+    STATE["flows_status"] = 403
+    ok, err = call("list_workflows", {})
+    check("a missing workflow scope names workflows.all.read (HubSpot's scope picker has no plain automation scope)",
+          not ok and "`workflows.all.read` scope" in err, err[:200])
+    STATE["flows_status"] = 200
 
     print("\n-- create_form copies a form under a new name")
     CALLS.clear()

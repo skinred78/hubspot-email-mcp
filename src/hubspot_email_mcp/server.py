@@ -3342,7 +3342,7 @@ def list_workflows(search: Optional[str] = None, limit: int = 50, after: Optiona
         params["after"] = after
     code, data = _guarded_call("GET", "/automation/v4/flows", params=params)
     if code != 200:
-        raise RuntimeError(_hs_failure("Reading workflows", code, data, "automation"))
+        raise RuntimeError(_hs_failure("Reading workflows", code, data, "workflows.all.read"))
     flows = [{"id": f.get("id"), "name": f.get("name"), "isEnabled": f.get("isEnabled"),
               "objectTypeId": f.get("objectTypeId"), "createdAt": f.get("createdAt"),
               "updatedAt": f.get("updatedAt")} for f in data.get("results", [])]
@@ -3377,7 +3377,7 @@ def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[s
     tid = _check_id(template_flow_id, _FLOW_ID_RE, "template_flow_id")
     code, tmpl = _guarded_call("GET", f"/automation/v4/flows/{tid}")
     if code != 200:
-        raise RuntimeError(_hs_failure("Reading the template workflow", code, tmpl, "automation"))
+        raise RuntimeError(_hs_failure("Reading the template workflow", code, tmpl, "workflows.all.read"))
     body = {k: v for k, v in tmpl.items() if k not in _FW_STRIP}
     body["name"] = name
     body["isEnabled"] = False
@@ -3409,7 +3409,7 @@ def create_workflow(template_flow_id: str, name: str, email_ids: Optional[List[s
     if code not in (200, 201) or not res.get("id"):
         audit_log({"event": "create_workflow", "status": "error", "template_flow_id": tid, "name": name,
                    "error": f"HTTP {code} {res.get('message', '')}"[:300]})
-        raise RuntimeError(_hs_failure("Creating the workflow", code, res, "automation"))
+        raise RuntimeError(_hs_failure("Creating the workflow", code, res, "workflows.all.write"))
     fid = str(res["id"])
     try:
         code, back = _guarded_call("GET", f"/automation/v4/flows/{fid}")
