@@ -3836,7 +3836,8 @@ def edit_page_draft(page_id: str, slots: Dict[str, str], page_type: str = "landi
         raise RuntimeError(_hs_failure(f"Reading page {pid}", code if code != 200 else code2,
                                        live if code != 200 else draft, "content"))
     _must_be_live(live, pid)
-    pending = _differs(live, draft)
+    # HubSpot gives a published page's draft its own timestamps, so those never count as pending work.
+    pending = _differs(live, draft, _VOLATILE)
     if pending:
         raise ValueError(f"page {pid} already has unpublished changes in {pending}. Someone may be editing it. "
                          "A person checks it in HubSpot and publishes or discards those changes first.")

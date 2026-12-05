@@ -262,6 +262,12 @@ def main():
         check(f"page {pid} refused ({why}), nothing written", not ok and why in err and not writes(), err[:120])
     ok, err = call("edit_page_draft", {"page_id": "100", "slots": {}})
     check("an empty edit is refused", not ok and "nothing to change" in err)
+    reset(); CALLS.clear()
+    LIVE["100"]["updatedAt"], DRAFT["100"]["updatedAt"] = "2026-12-05T03:00:00Z", "2026-12-05T03:02:26Z"
+    LIVE["100"]["updatedById"], DRAFT["100"]["updatedById"] = "1", "2"
+    ok, res = call("edit_page_draft", {"page_id": "100", "slots": {TEXT_KEY: "y"}})
+    check("a draft that differs from the live page only in its timestamps is not pending work (live 5 Dec defect)",
+          ok and all(res["checks"].values()) and [c[1] for c in writes()] == [f"{LP}/100/draft"], str(res)[:160])
 
     reset(); CALLS.clear()
     STATE["change_draft_after"] = 1
