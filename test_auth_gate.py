@@ -167,7 +167,9 @@ async def _idp_authorize(request):
 async def _idp_token(request):
     form = await request.form()
     if form.get("client_id") != ENTRA_CLIENT_ID or form.get("client_secret") != ENTRA_SECRET:
-        return JSONResponse({"error": "invalid_client"}, status_code=401)
+        return JSONResponse({"error": "invalid_client", "error_codes": [7000215],
+                             "error_description": "AADSTS7000215: Invalid client secret provided. " + str(form.get("client_secret"))},
+                            status_code=401)
     claims = _IDP_CODES.pop(form.get("code"), None)
     if claims is None:
         return JSONResponse({"error": "invalid_grant"}, status_code=400)
@@ -344,6 +346,46 @@ def main():
     refused = [a for a in audit_lines() if a.get("event") == "sign_in" and a.get("status") == "refused"]
     check("refusals are written to the audit log with the account tried",
           any(a.get("account") == STRANGER for a in refused), f"{len(refused)} refusal line(s)")
+
+    print("\n-- A wrong client secret: Microsoft's error code is logged, the secret is not")
+    good = server._oauth_provider._entra_client_secret
+    wrong = "11111111-2222-3333-4444-555555555555"
+    server._oauth_provider._entra_client_secret = wrong
+    import logging as _lg
+    seen_ms = []
+    class _GrabMs(_lg.Handler):
+        def emit(self, rec):
+            seen_ms.append(rec.getMessage())
+    gh = _GrabMs(); server.logger.addHandler(gh)
+    try:
+        r, _ = start_authorize(cid)
+        cb = browser_sign_in(r.headers["location"], ALLOWED)
+    finally:
+        server._oauth_provider._entra_client_secret = good
+        server.logger.removeHandler(gh)
+    check("wrong secret: the callback refuses with 'could not be confirmed'",
+          cb.status_code == 403 and "could not be confirmed" in cb.text, f"HTTP {cb.status_code}")
+    last = [a for a in audit_lines() if a.get("event") == "sign_in"][-1]
+    check("the audit line names Microsoft's error and AADSTS code",
+          "invalid_client" in last.get("reason", "") and "AADSTS7000215" in last.get("reason", ""), last.get("reason"))
+    check("the server log names the AADSTS code",
+          any("AADSTS7000215" in m for m in seen_ms), " | ".join(seen_ms)[:160])
+    check("neither the secret nor Microsoft's description text reaches the log or the audit",
+          not any(wrong in m or "Invalid client secret" in m for m in seen_ms + [json.dumps(a) for a in audit_lines()]))
+    saved_secret = os.environ["HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET"]
+    seen_ms.clear(); server.logger.addHandler(gh)
+    os.environ["HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET"] = wrong
+    try:
+        server._SimpleOAuthProvider()
+        os.environ["HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET"] = saved_secret
+        n_warn = sum("looks like the secret's ID" in m for m in seen_ms)
+        server._SimpleOAuthProvider()
+        n_after = sum("looks like the secret's ID" in m for m in seen_ms)
+    finally:
+        os.environ["HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET"] = saved_secret
+        server.logger.removeHandler(gh)
+    check("a secret in the Secret ID pattern gives a start-up warning; a real-looking secret does not",
+          n_warn == 1 and n_after == 1, f"{n_warn}, {n_after}")
 
     print("\n-- An allowed account connects")
     HUBSPOT_CALLS.clear()

@@ -60,6 +60,24 @@ def _parse_person_keys(raw: str) -> Dict[str, str]:
     return keys
 
 
+_GUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+class _MicrosoftRefused(Exception):
+    """Microsoft's token endpoint refused the code exchange."""
+
+
+def _microsoft_error(r) -> str:
+    """HTTP status, Microsoft's error name and its AADSTS codes. Nothing from the request."""
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    name = body.get("error") if isinstance(body.get("error"), str) else "unknown"
+    codes = [f"AADSTS{int(c)}" for c in (body.get("error_codes") or []) if str(c).isdigit()][:3]
+    return " ".join([f"HTTP {r.status_code}", re.sub(r"[^a-z_]", "", name.lower())[:40] or "unknown", *codes])
+
+
 class _SimpleOAuthProvider:
     """Minimal in-memory OAuth 2.0 authorization server for Claude.ai connector auth.
 
@@ -129,6 +147,12 @@ class _SimpleOAuthProvider:
             if u.strip()
         }
         self._pending: dict = {}  # Microsoft sign-ins in progress, keyed by state; memory only
+        if _GUID_RE.fullmatch(self._entra_client_secret):
+            # Azure shows a secret's ID beside its value; the ID never works as the secret (5 Dec 2026).
+            logger.warning(
+                "HUBSPOT_EMAIL_MCP_ENTRA_CLIENT_SECRET looks like the secret's ID, not its value. "
+                "Microsoft sign-in will fail. Make a new client secret in Entra and copy its Value column."
+            )
         if not self.signin_configured:
             logger.warning(
                 "Sign-in gate not configured (Entra tenant/client/secret or allowed accounts missing): "
@@ -284,7 +308,8 @@ class _SimpleOAuthProvider:
                 "redirect_uri": self._callback_url,
                 "scope": "openid profile",
             })
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise _MicrosoftRefused(_microsoft_error(r))
         payload = r.json()["id_token"].split(".")[1]
         payload += "=" * (-len(payload) % 4)
         return json.loads(base64.urlsafe_b64decode(payload))
@@ -322,8 +347,10 @@ class _SimpleOAuthProvider:
         try:
             claims = await self._redeem_microsoft_code(q["code"])
         except Exception as exc:
-            logger.warning("Microsoft code exchange failed: %s", type(exc).__name__)
-            audit_log({"event": "sign_in", "status": "refused", "reason": "code exchange failed",
+            # Microsoft's error name and AADSTS code only: never the code, the secret or the reply text.
+            detail = str(exc) if isinstance(exc, _MicrosoftRefused) else type(exc).__name__
+            logger.warning("Microsoft code exchange failed: %s", detail)
+            audit_log({"event": "sign_in", "status": "refused", "reason": f"code exchange failed: {detail}",
                        "client_id": pending["client_id"], "account": None})
             return PlainTextResponse("Sign-in could not be confirmed with Microsoft.", status_code=403)
         account = self._account_from_claims(claims, pending["nonce"])
